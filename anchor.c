@@ -18,7 +18,6 @@
 enum {
     MAX_ANCHORS         = 32,
     MAX_SIG_LEN         = 128,
-    MAX_VCPUS           = 128,
     MAX_EXPR_DEPTH      = 64,
     MAX_PEB_MODULES     = 256,
     STACK_TB_INSNS      = 256,
@@ -43,8 +42,11 @@ typedef enum {
 typedef struct {
     struct qemu_plugin_register *handle;
     char *name;
-    bool skip_in_dump;
+    uint64_t mask;
+    int shift;
 } RegEntry;
+
+typedef struct Expr Expr;
 
 typedef struct {
     size_t off;
@@ -60,20 +62,26 @@ typedef struct {
     char *sha256;
     char *dedup_of;
     double entropy;
-    bool queued_or_written;
+    uint8_t *data;
+    char *dedup_key;
 } DumpResult;
 
 typedef struct {
     char *filepath;
     uint8_t *data;
     size_t len;
-    bool do_fsync;
-    bool is_stop_sentinel;
+    char *dedup_key;
+    GString *json;
+    bool notify;
 } WriteJob;
 
 typedef struct {
+    char *basename;
+    bool pending;
+} DumpEntry;
+
+typedef struct {
     int id;
-    bool active;
 
     bool use_sig;
     uint8_t sig[MAX_SIG_LEN];
@@ -89,6 +97,9 @@ typedef struct {
     char *dumpva_expr;
     char *dumplen_expr;
     char *cond_expr;
+    Expr *dumpva;
+    Expr *dumplen;
+    Expr *condition;
     bool dump_regs;
     bool pause_on_hit;
     bool exit_on_hit;
@@ -99,7 +110,7 @@ typedef struct {
     double after_sec;
 
     uint64_t match_attempt;
-    uint64_t vcpu_attempt[MAX_VCPUS];
+    struct qemu_plugin_scoreboard *vcpu_attempt;
     uint64_t fire_count;
     uint64_t cond_eval_errors;
 } AnchorConfig;
@@ -108,6 +119,8 @@ typedef struct {
     uint32_t anchor_id;
     uint64_t insn_vaddr;
     uint64_t tb_vaddr;
+    uint8_t bytes[16];
+    size_t size;
     char *disas;
     char *symbol;
 } CallsiteData;
@@ -132,6 +145,13 @@ typedef struct {
 
 static AnchorConfig anchors[MAX_ANCHORS];
 static int num_anchors = 0;
+static uint32_t active_anchors;
+static uint32_t signature_anchors;
+static uint32_t by_first_byte[256];
+static uint32_t by_address[256];
+static bool system_emulation;
+
+_Static_assert(MAX_ANCHORS <= 32, "anchor masks require at most 32 entries");
 
 static PebWalkConfig peb_cfg = {
     .enabled      = true,
@@ -150,7 +170,7 @@ static char *log_path = NULL;
 static char *notify_sock_path = NULL;
 static FILE *log_fp = NULL;
 static GMutex log_mutex;
-static GTimer *run_timer = NULL;
+static gint64 start_us;
 static gint sock_err_logged = 0;
 
 static bool dedup_enabled = true;
@@ -161,7 +181,6 @@ static bool opt_async_write = true;
 
 static GMutex reg_init_mutex;
 static gint regs_initialized = 0;
-static GPtrArray *reg_list = NULL;
 static GPtrArray *dump_reg_list = NULL;
 static GHashTable *reg_by_name = NULL;
 
@@ -169,6 +188,7 @@ static GMutex callsite_mutex;
 static GHashTable *callsite_pool = NULL;
 
 static GMutex dedup_mutex;
+static GCond dedup_done;
 static GHashTable *seen_dumps = NULL;
 
 static GMutex peb_cache_mutex;
@@ -185,10 +205,9 @@ static GThread *writer_thread = NULL;
 static gint writer_running = 0;
 static gint writer_inflight = 0;
 
-static inline uint64_t rotl64(uint64_t x, int r)
+static inline uint64_t rotl64(uint64_t value, unsigned int shift)
 {
-    unsigned int ur = (unsigned int)r;
-    return (x << ur) | (x >> (~ur + 65U));
+    return (value << shift) | (value >> (64U - shift));
 }
 
 static inline uint64_t xxh64_round(uint64_t acc, uint64_t input)
@@ -226,10 +245,10 @@ static uint64_t calc_xxh64(const uint8_t data[], size_t len, uint64_t seed)
         uint64_t v4 = seed - p1;
         do {
             uint64_t k1, k2, k3, k4;
-            memcpy(&k1, data + pos, 8); v1 = xxh64_round(v1, k1); pos += 8;
-            memcpy(&k2, data + pos, 8); v2 = xxh64_round(v2, k2); pos += 8;
-            memcpy(&k3, data + pos, 8); v3 = xxh64_round(v3, k3); pos += 8;
-            memcpy(&k4, data + pos, 8); v4 = xxh64_round(v4, k4); pos += 8;
+            memcpy(&k1, data + pos, 8); v1 = xxh64_round(v1, GUINT64_FROM_LE(k1)); pos += 8;
+            memcpy(&k2, data + pos, 8); v2 = xxh64_round(v2, GUINT64_FROM_LE(k2)); pos += 8;
+            memcpy(&k3, data + pos, 8); v3 = xxh64_round(v3, GUINT64_FROM_LE(k3)); pos += 8;
+            memcpy(&k4, data + pos, 8); v4 = xxh64_round(v4, GUINT64_FROM_LE(k4)); pos += 8;
         } while (pos <= limit);
 
         h64 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
@@ -246,7 +265,7 @@ static uint64_t calc_xxh64(const uint8_t data[], size_t len, uint64_t seed)
     while (pos + 8 <= len) {
         uint64_t k1;
         memcpy(&k1, data + pos, 8);
-        k1 *= p2;
+        k1 = GUINT64_FROM_LE(k1) * p2;
         k1 = rotl64(k1, 31);
         k1 *= p1;
         h64 ^= k1;
@@ -257,7 +276,7 @@ static uint64_t calc_xxh64(const uint8_t data[], size_t len, uint64_t seed)
     if (pos + 4 <= len) {
         uint32_t k1;
         memcpy(&k1, data + pos, 4);
-        h64 ^= (uint64_t)k1 * p1;
+        h64 ^= (uint64_t)GUINT32_FROM_LE(k1) * p1;
         h64 = rotl64(h64, 23) * p2 + p3;
         pos += 4;
     }
@@ -303,11 +322,14 @@ static void append_json_escaped(GString *str, const char *s)
 
 static void log_json_line(const char *json_str)
 {
+    static bool reported_error;
     g_mutex_lock(&log_mutex);
     if (log_fp) {
-        fputs(json_str, log_fp);
-        fputc('\n', log_fp);
-        fflush(log_fp);
+        if ((fputs(json_str, log_fp) == EOF || fputc('\n', log_fp) == EOF || fflush(log_fp)) &&
+            !reported_error) {
+            fprintf(stderr, "[anchor] Cannot write log %s: %s\n", log_path, strerror(errno));
+            reported_error = true;
+        }
     } else {
         qemu_plugin_outs(json_str);
         qemu_plugin_outs("\n");
@@ -321,19 +343,57 @@ static bool write_buffer_to_file(
     size_t len,
     bool do_fsync)
 {
-    FILE *fp = fopen(filepath, "wb");
-    if (!fp) {
-        return false;
+    int fd = open(filepath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    size_t written = 0;
+    while (written < len) {
+        ssize_t amount = write(fd, data + written, len - written);
+        if (amount < 0 && errno == EINTR) continue;
+        if (amount <= 0) break;
+        written += (size_t)amount;
     }
-    bool ok = (fwrite(data, 1, len, fp) == len) && (fflush(fp) == 0);
-    if (ok && do_fsync) {
-        ok = (fsync(fileno(fp)) == 0);
-    }
-    fclose(fp);
+    bool ok = written == len && (!do_fsync || fsync(fd) == 0);
+    if (close(fd) != 0) ok = false;
     if (!ok) {
         unlink(filepath);
     }
     return ok;
+}
+
+static void free_dump_entry(gpointer data)
+{
+    DumpEntry *entry = data;
+    g_free(entry->basename);
+    g_free(entry);
+}
+
+static void notify_external_orchestrator(const char *json_str);
+
+static void finish_dump(WriteJob *job, bool force_sync)
+{
+    bool ok = write_buffer_to_file(job->filepath, job->data, job->len, force_sync);
+    g_free(job->data);
+    if (ok) {
+        g_string_append_printf(job->json, ",\"dumped_len\":%zu,\"stored\":true,\"dump_path\":\"", job->len);
+        append_json_escaped(job->json, job->filepath);
+        g_string_append(job->json, "\"}");
+    } else {
+        g_string_append(job->json, ",\"dumped_len\":0,\"stored\":false,\"dump_error\":\"write_file_failed\"}");
+    }
+    log_json_line(job->json->str);
+    if (job->dedup_key) {
+        g_mutex_lock(&dedup_mutex);
+        DumpEntry *entry = g_hash_table_lookup(seen_dumps, job->dedup_key);
+        if (ok) entry->pending = false;
+        else g_hash_table_remove(seen_dumps, job->dedup_key);
+        g_cond_broadcast(&dedup_done);
+        g_mutex_unlock(&dedup_mutex);
+        g_free(job->dedup_key);
+    }
+    if (job->notify) notify_external_orchestrator(job->json->str);
+    g_string_free(job->json, TRUE);
+    g_free(job->filepath);
+    g_free(job);
 }
 
 static gpointer writer_thread_func(gpointer data)
@@ -347,16 +407,8 @@ static gpointer writer_thread_func(gpointer data)
         WriteJob *job = g_queue_pop_head(&writer_queue);
         g_mutex_unlock(&writer_mutex);
 
-        if (!job) continue;
-        if (job->is_stop_sentinel) {
-            g_free(job);
-            break;
-        }
-
-        (void)write_buffer_to_file(job->filepath, job->data, job->len, job->do_fsync);
-        g_free(job->filepath);
-        g_free(job->data);
-        g_free(job);
+        if (!job) break;
+        finish_dump(job, false);
 
         g_mutex_lock(&writer_mutex);
         writer_inflight--;
@@ -378,38 +430,24 @@ static void flush_writer_queue(void)
     g_mutex_unlock(&writer_mutex);
 }
 
-static bool submit_dump_write(
-    const char *filepath,
-    uint8_t *data,
-    size_t len,
-    bool force_sync)
+static void submit_dump_write(WriteJob *job, bool force_sync)
 {
-    if (!opt_async_write || !g_atomic_int_get(&writer_running) || force_sync) {
-        bool ok = write_buffer_to_file(filepath, data, len, force_sync || opt_fsync_every);
-        g_free(data);
-        return ok;
+    if (!g_atomic_int_get(&writer_running) || force_sync) {
+        finish_dump(job, force_sync);
+        return;
     }
 
     g_mutex_lock(&writer_mutex);
     if (writer_inflight >= MAX_WRITER_QUEUE) {
         g_mutex_unlock(&writer_mutex);
-        bool ok = write_buffer_to_file(filepath, data, len, opt_fsync_every);
-        g_free(data);
-        return ok;
+        finish_dump(job, false);
+        return;
     }
-
-    WriteJob *job = g_new0(WriteJob, 1);
-    job->filepath = g_strdup(filepath);
-    job->data     = data;
-    job->len      = len;
-    job->do_fsync = opt_fsync_every;
-    job->is_stop_sentinel = false;
 
     writer_inflight++;
     g_queue_push_tail(&writer_queue, job);
     g_cond_signal(&writer_cond);
     g_mutex_unlock(&writer_mutex);
-    return true;
 }
 
 static bool wait_fd_writable(int fd, int timeout_ms)
@@ -463,14 +501,9 @@ static void notify_external_orchestrator(const char *json_str)
     if (!notify_sock_path || notify_sock_path[0] == '\0') {
         return;
     }
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return;
-    }
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
 
     struct sockaddr_un addr;
@@ -574,6 +607,8 @@ static void free_reg_entry(gpointer data)
     g_free(re);
 }
 
+static void add_register_aliases(void);
+
 static void vcpu_init_cb(unsigned int vcpu_index, void *userdata)
 {
     (void)vcpu_index;
@@ -585,9 +620,8 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata)
 
     g_mutex_lock(&reg_init_mutex);
     if (!g_atomic_int_get(&regs_initialized)) {
-        reg_list = g_ptr_array_new_with_free_func(free_reg_entry);
         dump_reg_list = g_ptr_array_new();
-        reg_by_name = g_hash_table_new(g_str_hash, g_str_equal);
+        reg_by_name = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, free_reg_entry);
 
         g_autoptr(GArray) regs = qemu_plugin_get_registers();
         if (regs) {
@@ -597,13 +631,17 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata)
                 RegEntry *re = g_new0(RegEntry, 1);
                 re->handle = desc->handle;
                 re->name = g_ascii_strdown(desc->name, -1);
-                re->skip_in_dump = should_skip_reg_in_dump(re->name);
-                g_ptr_array_add(reg_list, re);
-                if (!re->skip_in_dump) {
+                re->mask = UINT64_MAX;
+                if (g_hash_table_contains(reg_by_name, re->name)) {
+                    free_reg_entry(re);
+                    continue;
+                }
+                if (!should_skip_reg_in_dump(re->name)) {
                     g_ptr_array_add(dump_reg_list, re);
                 }
                 g_hash_table_insert(reg_by_name, re->name, re);
             }
+            add_register_aliases();
         }
         g_atomic_int_set(&regs_initialized, 1);
     }
@@ -660,21 +698,24 @@ static const char *known_full_regs[] = {
     "dr0", "dr1", "dr2", "dr3", "dr6", "dr7", "pkru"
 };
 
-static const char *map_x86_subreg(
-    const char *name,
-    uint64_t mask_out[1],
-    int shift_out[1])
+static void add_register_aliases(void)
 {
-    mask_out[0] = UINT64_MAX;
-    shift_out[0] = 0;
-    for (size_t i = 0; i < G_N_ELEMENTS(x86_subreg_table); i++) {
-        if (g_strcmp0(name, x86_subreg_table[i].alias) == 0) {
-            mask_out[0]  = x86_subreg_table[i].mask;
-            shift_out[0] = x86_subreg_table[i].shift;
-            return x86_subreg_table[i].parent;
+    for (size_t index = 0; index < G_N_ELEMENTS(x86_subreg_table); index++) {
+        const SubRegMap *map = &x86_subreg_table[index];
+        if (g_hash_table_contains(reg_by_name, map->alias)) continue;
+        RegEntry *parent = g_hash_table_lookup(reg_by_name, map->parent);
+        if (!parent && map->parent[0] == 'r' && strlen(map->parent) == 3) {
+            char fallback[] = { 'e', map->parent[1], map->parent[2], '\0' };
+            parent = g_hash_table_lookup(reg_by_name, fallback);
         }
+        if (!parent) continue;
+        RegEntry *alias = g_new0(RegEntry, 1);
+        alias->handle = parent->handle;
+        alias->name = g_strdup(map->alias);
+        alias->mask = map->mask;
+        alias->shift = map->shift;
+        g_hash_table_insert(reg_by_name, alias->name, alias);
     }
-    return name;
 }
 
 static bool is_known_x86_reg_name(const char *name)
@@ -698,58 +739,37 @@ static bool is_known_x86_reg_name(const char *name)
     return false;
 }
 
-static bool read_reg_entry_u64(RegEntry *re, uint64_t val_out[1])
+static GPrivate scratch_buffer = G_PRIVATE_INIT((GDestroyNotify)g_byte_array_unref);
+
+static GByteArray *get_scratch_buffer(void)
 {
-    g_autoptr(GByteArray) buf = g_byte_array_new();
-    int ret = qemu_plugin_read_register(re->handle, buf);
-    if (ret <= 0 || buf->len == 0 || buf->len > sizeof(uint64_t)) {
+    GByteArray *buf = g_private_get(&scratch_buffer);
+    if (!buf) {
+        buf = g_byte_array_sized_new(16);
+        g_private_set(&scratch_buffer, buf);
+    }
+    g_byte_array_set_size(buf, 0);
+    return buf;
+}
+
+static bool read_reg_entry_u64(const RegEntry *entry, uint64_t *result)
+{
+    GByteArray *buf = get_scratch_buffer();
+    if (!qemu_plugin_read_register(entry->handle, buf) || !buf->len || buf->len > 8) {
         return false;
     }
-    uint64_t v = 0;
-    memcpy(&v, buf->data, buf->len);
-    val_out[0] = v;
+    uint64_t value = 0;
+    memcpy(&value, buf->data, buf->len);
+    *result = (GUINT64_FROM_LE(value) >> entry->shift) & entry->mask;
     return true;
 }
 
 static bool read_reg_u64(const char *name, uint64_t val_out[1])
 {
-    if (!g_atomic_int_get(&regs_initialized)) {
-        vcpu_init_cb(0, NULL);
-    }
-    if (!reg_by_name) {
-        return false;
-    }
-    uint64_t mask = UINT64_MAX;
-    int shift = 0;
-    const char *lookup_name = map_x86_subreg(name, &mask, &shift);
-    RegEntry *re = g_hash_table_lookup(reg_by_name, lookup_name);
-    if (!re && (mask != UINT64_MAX || shift != 0)) {
-        re = g_hash_table_lookup(reg_by_name, name);
-        mask = UINT64_MAX;
-        shift = 0;
-    }
-    if (!re) {
-        return false;
-    }
-    uint64_t v = 0;
-    if (!read_reg_entry_u64(re, &v)) {
-        return false;
-    }
-    val_out[0] = (v >> shift) & mask;
-    return true;
+    if (!g_atomic_int_get(&regs_initialized)) return false;
+    RegEntry *entry = g_hash_table_lookup(reg_by_name, name);
+    return entry && read_reg_entry_u64(entry, val_out);
 }
-
-static bool eval_expr_depth(
-    const char *expr,
-    uint64_t cur_rip,
-    uint64_t out_val[1],
-    int depth);
-
-static bool validate_expr_syntax(
-    const char *expr,
-    int depth,
-    bool warn_mixed_ops[1],
-    char *err_msg[1]);
 
 static bool is_wrapped_in_brackets(const char *s, size_t len, char open_c, char close_c)
 {
@@ -803,535 +823,226 @@ static size_t match_deref_func_prefix(const char *token, size_t len, size_t dere
     return 0;
 }
 
-static bool validate_term_syntax(
-    const char *s,
-    size_t len,
-    int depth,
-    bool warn_mixed_ops[1],
-    char *err_msg[1])
+typedef enum {
+    EX_LITERAL, EX_IP, EX_REG, EX_LOAD, EX_NEG, EX_INVERT, EX_NOT,
+    EX_ADD, EX_SUB, EX_AND, EX_XOR, EX_OR,
+    EX_EQ, EX_NE, EX_LT, EX_LE, EX_GT, EX_GE, EX_ALL, EX_ANY
+} ExprOp;
+
+struct Expr {
+    ExprOp op;
+    uint64_t value;
+    char *reg;
+    Expr *left;
+    Expr *right;
+};
+
+static void free_expr(Expr *expr)
+{
+    if (!expr) return;
+    free_expr(expr->left);
+    free_expr(expr->right);
+    g_free(expr->reg);
+    g_free(expr);
+}
+
+typedef struct {
+    const char *error;
+    bool mixed_ops;
+    bool negative_cmp;
+} ParseInfo;
+
+typedef struct {
+    const char *token;
+    ExprOp op;
+    int precedence;
+} BinaryOp;
+
+static const BinaryOp binary_ops[] = {
+    { "||", EX_ANY, 1 }, { "&&", EX_ALL, 2 },
+    { "==", EX_EQ, 3 }, { "!=", EX_NE, 3 }, { "<=", EX_LE, 3 },
+    { ">=", EX_GE, 3 }, { "<", EX_LT, 3 }, { ">", EX_GT, 3 },
+    { "|", EX_OR, 4 }, { "^", EX_XOR, 5 }, { "&", EX_AND, 6 },
+    { "+", EX_ADD, 7 }, { "-", EX_SUB, 7 }
+};
+
+static Expr *parse_expr(char *text, bool condition, unsigned depth, ParseInfo *info)
 {
     if (depth > MAX_EXPR_DEPTH) {
-        err_msg[0] = g_strdup("expression exceeds maximum recursion depth");
-        return false;
+        info->error = "expression exceeds maximum recursion depth";
+        return NULL;
     }
-    while (len > 0 && isspace((unsigned char)s[0])) {
-        s++;
-        len--;
-    }
-    while (len > 0 && isspace((unsigned char)s[len - 1])) {
-        len--;
-    }
-    if (len == 0) {
-        err_msg[0] = g_strdup("empty operand in expression");
-        return false;
+    text = g_strstrip(text);
+    size_t len = strlen(text);
+    if (!len || !has_balanced_brackets(text, len)) {
+        info->error = len ? "unbalanced brackets" : "empty operand";
+        return NULL;
     }
 
-    if (is_wrapped_in_brackets(s, len, '(', ')') ||
-        is_wrapped_in_brackets(s, len, '[', ']')) {
-        g_autofree char *inner = g_strndup(s + 1, len - 2);
-        return validate_expr_syntax(inner, depth + 1, warn_mixed_ops, err_msg);
-    }
-
-    if (s[0] == '-' || s[0] == '~') {
-        return validate_term_syntax(s + 1, len - 1, depth + 1, warn_mixed_ops, err_msg);
-    }
-
-    g_autofree char *token = g_strndup(s, len);
-
-    size_t deref_sz = 0;
-    size_t body_off = match_deref_func_prefix(token, len, &deref_sz);
-    if (body_off > 0) {
-        if (len <= body_off + 1) {
-            err_msg[0] = g_strdup_printf("empty address expression in '%s'", token);
-            return false;
+    const BinaryOp *split = NULL;
+    char *separator = NULL;
+    int nesting = 0;
+    bool additive = false, bitwise = false;
+    for (char *cursor = text; *cursor; cursor++) {
+        if (*cursor == '(' || *cursor == '[') nesting++;
+        else if (*cursor == ')' || *cursor == ']') nesting--;
+        if (nesting || !strchr("|&^+-!=<>", *cursor)) continue;
+        if (*cursor == '-') {
+            char *prev = cursor;
+            while (prev > text && g_ascii_isspace(prev[-1])) prev--;
+            if (prev == text || strchr("+-&|^~!=<>", prev[-1])) continue;
         }
-        g_autofree char *sub = g_strndup(token + body_off, len - body_off - 1);
-        return validate_expr_syntax(sub, depth + 1, warn_mixed_ops, err_msg);
+        for (size_t index = 0; index < G_N_ELEMENTS(binary_ops); index++) {
+            const BinaryOp *op = &binary_ops[index];
+            if (!g_str_has_prefix(cursor, op->token)) continue;
+            if (!condition && op->precedence <= 3) {
+                info->error = "logical operators and comparisons require cond";
+                return NULL;
+            }
+            if (!split || op->precedence < split->precedence ||
+                (op->precedence == split->precedence && op->precedence > 3)) {
+                split = op;
+                separator = cursor;
+            }
+            additive |= op->precedence == 7;
+            bitwise |= op->precedence >= 4 && op->precedence <= 6;
+            if (op->token[1]) cursor++;
+            break;
+        }
     }
 
-    if (isdigit((unsigned char)token[0])) {
-        char *endptr = NULL;
+    if (!split && (is_wrapped_in_brackets(text, len, '(', ')') ||
+                   is_wrapped_in_brackets(text, len, '[', ']'))) {
+        text[len - 1] = '\0';
+        return parse_expr(text + 1, condition && text[0] == '(', depth + 1, info);
+    }
+    Expr *node = g_new0(Expr, 1);
+    if (condition && text[0] == '!' && text[1] != '=' && (!split || split->precedence > 2)) {
+        node->op = EX_NOT;
+        node->left = parse_expr(text + 1, true, depth + 1, info);
+        if (!node->left) goto fail;
+    } else if (split) {
+        *separator = '\0';
+        char *right = separator + strlen(split->token);
+        bool logical = split->op == EX_ANY || split->op == EX_ALL;
+        if (split->precedence > 3 && additive && bitwise) info->mixed_ops = true;
+        node->op = split->op;
+        node->left = parse_expr(text, logical, depth + 1, info);
+        if (!node->left) goto fail;
+        node->right = parse_expr(right, logical, depth + 1, info);
+        if (!node->right) goto fail;
+        if (split->precedence == 3 && (node->left->op == EX_NEG || node->right->op == EX_NEG)) {
+            info->negative_cmp = true;
+        }
+    } else if (text[0] == '-' || text[0] == '~') {
+        node->op = text[0] == '-' ? EX_NEG : EX_INVERT;
+        node->left = parse_expr(text + 1, false, depth + 1, info);
+        if (!node->left) goto fail;
+    } else if (g_ascii_isdigit(text[0])) {
+        char *end = NULL;
         errno = 0;
-        (void)g_ascii_strtoull(token, &endptr, 0);
-        if (errno == 0 && endptr && endptr[0] == '\0') {
-            return true;
+        node->op = EX_LITERAL;
+        node->value = g_ascii_strtoull(text, &end, 0);
+        if (errno || *end) {
+            info->error = "invalid numeric literal";
+            goto fail;
         }
-        err_msg[0] = g_strdup_printf("invalid numeric literal '%s'", token);
-        return false;
-    }
-
-    if (is_known_x86_reg_name(token)) {
-        return true;
-    }
-
-    err_msg[0] = g_strdup_printf("unknown register or invalid token '%s'", token);
-    return false;
-}
-
-static bool validate_expr_syntax(
-    const char *expr,
-    int depth,
-    bool warn_mixed_ops[1],
-    char *err_msg[1])
-{
-    if (!expr || expr[0] == '\0') {
-        err_msg[0] = g_strdup("empty expression");
-        return false;
-    }
-    if (depth > MAX_EXPR_DEPTH) {
-        err_msg[0] = g_strdup("expression exceeds maximum recursion depth");
-        return false;
-    }
-
-    size_t len = strlen(expr);
-    while (len > 0 && isspace((unsigned char)expr[0])) {
-        expr++;
-        len--;
-    }
-    while (len > 0 && isspace((unsigned char)expr[len - 1])) {
-        len--;
-    }
-    if (len == 0) {
-        err_msg[0] = g_strdup("empty expression");
-        return false;
-    }
-    if (!has_balanced_brackets(expr, len)) {
-        err_msg[0] = g_strdup_printf("unbalanced brackets in '%s'", expr);
-        return false;
-    }
-
-    bool has_top_bitwise = false;
-    bool has_top_additive = false;
-    {
-        int p = 0, b = 0;
-        for (size_t i = 0; i < len; i++) {
-            char c = expr[i];
-            if (c == '(') p++;
-            else if (c == ')') p--;
-            else if (c == '[') b++;
-            else if (c == ']') b--;
-            else if (p == 0 && b == 0) {
-                if (c == '&' || c == '|' || c == '^') has_top_bitwise = true;
-                else if (c == '+' || c == '-') {
-                    if (c == '-') {
-                        ssize_t j = (ssize_t)i - 1;
-                        while (j >= 0 && isspace((unsigned char)expr[j])) j--;
-                        if (j < 0 || strchr("+-&|^([~", expr[j]) != NULL) continue;
-                    }
-                    has_top_additive = true;
-                }
-            }
-        }
-        if (has_top_bitwise && has_top_additive && warn_mixed_ops) {
-            warn_mixed_ops[0] = true;
-        }
-    }
-
-    for (int pass = 0; pass < 4; pass++) {
-        int paren = 0, bracket = 0;
-        for (ssize_t i = (ssize_t)len - 1; i >= 0; i--) {
-            char c = expr[i];
-            if (c == ')') paren++;
-            else if (c == '(') paren--;
-            else if (c == ']') bracket++;
-            else if (c == '[') bracket--;
-            else if (paren == 0 && bracket == 0) {
-                bool match_op = false;
-                if (pass == 0 && c == '|') match_op = true;
-                else if (pass == 1 && c == '^') match_op = true;
-                else if (pass == 2 && c == '&') match_op = true;
-                else if (pass == 3 && (c == '+' || c == '-')) match_op = true;
-                if (!match_op) continue;
-
-                if (c == '-') {
-                    ssize_t j = i - 1;
-                    while (j >= 0 && isspace((unsigned char)expr[j])) j--;
-                    if (j < 0 || strchr("+-&|^([~", expr[j]) != NULL) {
-                        continue;
-                    }
-                }
-
-                g_autofree char *left_s = g_strndup(expr, (size_t)i);
-                g_autofree char *right_s = g_strndup(expr + i + 1, len - (size_t)i - 1);
-                return validate_expr_syntax(left_s, depth + 1, warn_mixed_ops, err_msg) &&
-                       validate_expr_syntax(right_s, depth + 1, warn_mixed_ops, err_msg);
-            }
-        }
-    }
-
-    return validate_term_syntax(expr, len, depth, warn_mixed_ops, err_msg);
-}
-
-static bool is_negative_literal_str(const char *s)
-{
-    while (s[0] != '\0' && isspace((unsigned char)s[0])) s++;
-    if (s[0] != '-') return false;
-    s++;
-    while (s[0] != '\0' && isspace((unsigned char)s[0])) s++;
-    return isdigit((unsigned char)s[0]) != 0;
-}
-
-static bool validate_cond_syntax(
-    const char *cond,
-    int depth,
-    bool warn_neg_cmp[1],
-    bool warn_mixed_ops[1],
-    char *err_msg[1])
-{
-    if (!cond || depth > MAX_EXPR_DEPTH) {
-        err_msg[0] = g_strdup("condition exceeds maximum recursion depth");
-        return false;
-    }
-
-    size_t len = strlen(cond);
-    while (len > 0 && isspace((unsigned char)cond[0])) {
-        cond++;
-        len--;
-    }
-    while (len > 0 && isspace((unsigned char)cond[len - 1])) {
-        len--;
-    }
-    if (len == 0) {
-        err_msg[0] = g_strdup("empty condition");
-        return false;
-    }
-    if (!has_balanced_brackets(cond, len)) {
-        err_msg[0] = g_strdup_printf("unbalanced brackets in condition '%s'", cond);
-        return false;
-    }
-
-    for (int pass = 0; pass < 2; pass++) {
-        const char *tok = (pass == 0) ? "||" : "&&";
-        int paren = 0, bracket = 0;
-        for (size_t i = 0; i + 1 < len; i++) {
-            char c = cond[i];
-            if (c == '(') paren++;
-            else if (c == ')') paren--;
-            else if (c == '[') bracket++;
-            else if (c == ']') bracket--;
-            else if (paren == 0 && bracket == 0 &&
-                     cond[i] == tok[0] && cond[i + 1] == tok[1]) {
-                g_autofree char *lhs = g_strndup(cond, i);
-                g_autofree char *rhs = g_strndup(cond + i + 2, len - i - 2);
-                return validate_cond_syntax(lhs, depth + 1, warn_neg_cmp, warn_mixed_ops, err_msg) &&
-                       validate_cond_syntax(rhs, depth + 1, warn_neg_cmp, warn_mixed_ops, err_msg);
-            }
-        }
-    }
-
-    if (is_wrapped_in_brackets(cond, len, '(', ')')) {
-        g_autofree char *inner = g_strndup(cond + 1, len - 2);
-        return validate_cond_syntax(inner, depth + 1, warn_neg_cmp, warn_mixed_ops, err_msg);
-    }
-
-    if (cond[0] == '!' && cond[1] != '=') {
-        g_autofree char *sub = g_strndup(cond + 1, len - 1);
-        return validate_cond_syntax(sub, depth + 1, warn_neg_cmp, warn_mixed_ops, err_msg);
-    }
-
-    const char *ops[] = { "==", "!=", "<=", ">=", "<", ">" };
-    for (size_t o = 0; o < G_N_ELEMENTS(ops); o++) {
-        size_t op_len = strlen(ops[o]);
-        int paren = 0, bracket = 0;
-        for (size_t i = 0; i + op_len <= len; i++) {
-            char c = cond[i];
-            if (c == '(') paren++;
-            else if (c == ')') paren--;
-            else if (c == '[') bracket++;
-            else if (c == ']') bracket--;
-            else if (paren == 0 && bracket == 0 &&
-                     strncmp(cond + i, ops[o], op_len) == 0) {
-                g_autofree char *lhs_s = g_strndup(cond, i);
-                g_autofree char *rhs_s = g_strndup(cond + i + op_len, len - i - op_len);
-                if (warn_neg_cmp && (is_negative_literal_str(lhs_s) || is_negative_literal_str(rhs_s))) {
-                    warn_neg_cmp[0] = true;
-                }
-                return validate_expr_syntax(lhs_s, depth + 1, warn_mixed_ops, err_msg) &&
-                       validate_expr_syntax(rhs_s, depth + 1, warn_mixed_ops, err_msg);
-            }
-        }
-    }
-
-    return validate_expr_syntax(cond, depth + 1, warn_mixed_ops, err_msg);
-}
-
-static bool eval_term_depth(
-    const char *s,
-    size_t len,
-    uint64_t cur_rip,
-    uint64_t out_val[1],
-    int depth)
-{
-    if (depth > MAX_EXPR_DEPTH) {
-        return false;
-    }
-    while (len > 0 && isspace((unsigned char)s[0])) {
-        s++;
-        len--;
-    }
-    while (len > 0 && isspace((unsigned char)s[len - 1])) {
-        len--;
-    }
-    if (len == 0) return false;
-
-    if (is_wrapped_in_brackets(s, len, '(', ')') ||
-        is_wrapped_in_brackets(s, len, '[', ']')) {
-        g_autofree char *inner_expr = g_strndup(s + 1, len - 2);
-        return eval_expr_depth(inner_expr, cur_rip, out_val, depth + 1);
-    }
-
-    if (s[0] == '-' || s[0] == '~') {
-        char op = s[0];
-        uint64_t v = 0;
-        if (eval_term_depth(s + 1, len - 1, cur_rip, &v, depth + 1)) {
-            out_val[0] = (op == '-') ? (uint64_t)(-(int64_t)v) : ~v;
-            return true;
-        }
-        return false;
-    }
-
-    g_autofree char *token = g_strndup(s, len);
-
-    size_t deref_size = 0;
-    size_t body_off = match_deref_func_prefix(token, len, &deref_size);
-    if (body_off > 0) {
-        if (len <= body_off + 1) {
-            return false;
-        }
-        g_autofree char *sub = g_strndup(token + body_off, len - body_off - 1);
-        uint64_t addr = 0;
-        if (!eval_expr_depth(sub, cur_rip, &addr, depth + 1)) {
-            return false;
-        }
-        g_autoptr(GByteArray) mem = g_byte_array_new();
-        if (!qemu_plugin_read_memory_vaddr(addr, mem, deref_size)) {
-            return false;
-        }
-        uint64_t v = 0;
-        memcpy(&v, mem->data, deref_size);
-        out_val[0] = v;
-        return true;
-    }
-
-    if (isdigit((unsigned char)token[0])) {
-        char *endptr = NULL;
-        errno = 0;
-        uint64_t v = g_ascii_strtoull(token, &endptr, 0);
-        if (errno == 0 && endptr && endptr[0] == '\0') {
-            out_val[0] = v;
-            return true;
-        }
-        return false;
-    }
-
-    char *low = g_ascii_strdown(token, -1);
-    bool reg_ok = false;
-    if (g_strcmp0(low, "rip") == 0 || g_strcmp0(low, "eip") == 0) {
-        out_val[0] = cur_rip;
-        reg_ok = true;
-    } else if (g_strcmp0(low, "ip") == 0) {
-        out_val[0] = cur_rip & 0xFFFFULL;
-        reg_ok = true;
     } else {
-        reg_ok = read_reg_u64(low, out_val);
+        size_t width = 0;
+        size_t offset = match_deref_func_prefix(text, len, &width);
+        if (offset) {
+            text[len - 1] = '\0';
+            node->op = EX_LOAD;
+            node->value = width;
+            node->left = parse_expr(text + offset, false, depth + 1, info);
+            if (!node->left) goto fail;
+        } else if (!is_known_x86_reg_name(text)) {
+            info->error = "unknown register or invalid token";
+            goto fail;
+        } else if (!g_ascii_strcasecmp(text, "rip") || !g_ascii_strcasecmp(text, "eip") ||
+                   !g_ascii_strcasecmp(text, "ip")) {
+            node->op = EX_IP;
+            node->value = len == 2 ? UINT16_MAX : g_ascii_tolower(text[0]) == 'e' ? UINT32_MAX : UINT64_MAX;
+        } else {
+            node->op = EX_REG;
+            node->reg = g_ascii_strdown(text, -1);
+        }
     }
-    g_free(low);
-    return reg_ok;
+    return node;
+
+fail:
+    free_expr(node);
+    return NULL;
 }
 
-static bool eval_expr_depth(
-    const char *expr,
-    uint64_t cur_rip,
-    uint64_t out_val[1],
-    int depth)
+static bool compile_expr(int anchor_id, const char *key, const char *text, Expr **result)
 {
-    if (!expr || expr[0] == '\0' || depth > MAX_EXPR_DEPTH) {
+    if (!text) return true;
+    ParseInfo info = { 0 };
+    g_autofree char *copy = g_strdup(text);
+    *result = parse_expr(copy, strcmp(key, "cond") == 0, 0, &info);
+    if (!*result) {
+        fprintf(stderr, "[anchor] Anchor #%d invalid %s='%s': %s\n", anchor_id, key, text, info.error);
         return false;
     }
-
-    size_t len = strlen(expr);
-    while (len > 0 && isspace((unsigned char)expr[0])) {
-        expr++;
-        len--;
+    if (info.negative_cmp) {
+        fprintf(stderr, "[anchor] warn: anchor #%d cond='%s': compare is unsigned u64\n", anchor_id, text);
     }
-    while (len > 0 && isspace((unsigned char)expr[len - 1])) {
-        len--;
+    if (info.mixed_ops) {
+        fprintf(stderr, "[anchor] warn: anchor #%d %s='%s': +/- bind tighter than &|^, add parens\n",
+                anchor_id, key, text);
     }
-    if (len == 0) return false;
-
-    for (int pass = 0; pass < 4; pass++) {
-        int paren = 0;
-        int bracket = 0;
-        for (ssize_t i = (ssize_t)len - 1; i >= 0; i--) {
-            char c = expr[i];
-            if (c == ')') paren++;
-            else if (c == '(') paren--;
-            else if (c == ']') bracket++;
-            else if (c == '[') bracket--;
-            else if (paren == 0 && bracket == 0) {
-                bool match_op = false;
-                if (pass == 0 && c == '|') match_op = true;
-                else if (pass == 1 && c == '^') match_op = true;
-                else if (pass == 2 && c == '&') match_op = true;
-                else if (pass == 3 && (c == '+' || c == '-')) match_op = true;
-                if (!match_op) continue;
-
-                if (c == '-') {
-                    ssize_t j = i - 1;
-                    while (j >= 0 && isspace((unsigned char)expr[j])) j--;
-                    if (j < 0 || strchr("+-&|^([~", expr[j]) != NULL) {
-                        continue;
-                    }
-                }
-
-                g_autofree char *left_s = g_strndup(expr, (size_t)i);
-                g_autofree char *right_s = g_strndup(expr + i + 1, len - (size_t)i - 1);
-                uint64_t lval = 0, rval = 0;
-                if (!eval_expr_depth(left_s, cur_rip, &lval, depth + 1) ||
-                    !eval_expr_depth(right_s, cur_rip, &rval, depth + 1)) {
-                    return false;
-                }
-                if (c == '+') out_val[0] = lval + rval;
-                else if (c == '-') out_val[0] = lval - rval;
-                else if (c == '&') out_val[0] = lval & rval;
-                else if (c == '|') out_val[0] = lval | rval;
-                else if (c == '^') out_val[0] = lval ^ rval;
-                return true;
-            }
-        }
-    }
-
-    return eval_term_depth(expr, len, cur_rip, out_val, depth);
+    return true;
 }
 
-static bool eval_expr(const char *expr, uint64_t cur_rip, uint64_t out_val[1])
+static bool read_guest_value(uint64_t addr, size_t width, uint64_t *result)
 {
-    return eval_expr_depth(expr, cur_rip, out_val, 0);
+    GByteArray *buf = get_scratch_buffer();
+    if (addr > UINT64_MAX - (width - 1) || !qemu_plugin_read_memory_vaddr(addr, buf, width) ||
+        buf->len < width) return false;
+    uint64_t value = 0;
+    memcpy(&value, buf->data, width);
+    *result = GUINT64_FROM_LE(value);
+    return true;
 }
 
-static bool eval_condition_depth(
-    const char *cond,
-    uint64_t cur_rip,
-    int depth,
-    bool eval_ok[1])
+static bool eval_expr(const Expr *expr, uint64_t rip, uint64_t *result)
 {
-    if (!cond || depth > MAX_EXPR_DEPTH) {
-        eval_ok[0] = false;
-        return false;
-    }
+    if (expr->op == EX_LITERAL) { *result = expr->value; return true; }
+    if (expr->op == EX_IP) { *result = rip & expr->value; return true; }
+    if (expr->op == EX_REG) return read_reg_u64(expr->reg, result);
 
-    size_t len = strlen(cond);
-    while (len > 0 && isspace((unsigned char)cond[0])) {
-        cond++;
-        len--;
+    uint64_t left = 0, right = 0;
+    bool valid = eval_expr(expr->left, rip, &left);
+    if (expr->op == EX_ANY) {
+        if (valid && left) { *result = 1; return true; }
+        if (!eval_expr(expr->right, rip, &right)) return false;
+        *result = right != 0;
+        return valid || right != 0;
     }
-    while (len > 0 && isspace((unsigned char)cond[len - 1])) {
-        len--;
+    if (!valid) return false;
+    if (expr->op == EX_ALL && !left) { *result = 0; return true; }
+    if (expr->right && !eval_expr(expr->right, rip, &right)) return false;
+    switch (expr->op) {
+    case EX_LOAD: return read_guest_value(left, (size_t)expr->value, result);
+    case EX_NEG: *result = 0ULL - left; break;
+    case EX_INVERT: *result = ~left; break;
+    case EX_NOT: *result = !left; break;
+    case EX_ADD: *result = left + right; break;
+    case EX_SUB: *result = left - right; break;
+    case EX_AND: *result = left & right; break;
+    case EX_XOR: *result = left ^ right; break;
+    case EX_OR: *result = left | right; break;
+    case EX_EQ: *result = left == right; break;
+    case EX_NE: *result = left != right; break;
+    case EX_LT: *result = left < right; break;
+    case EX_LE: *result = left <= right; break;
+    case EX_GT: *result = left > right; break;
+    case EX_GE: *result = left >= right; break;
+    case EX_ALL: *result = right != 0; break;
+    default: return false;
     }
-    if (len == 0) return true;
-
-    for (int pass = 0; pass < 2; pass++) {
-        const char *tok = (pass == 0) ? "||" : "&&";
-        int paren = 0, bracket = 0;
-        for (size_t i = 0; i + 1 < len; i++) {
-            char c = cond[i];
-            if (c == '(') paren++;
-            else if (c == ')') paren--;
-            else if (c == '[') bracket++;
-            else if (c == ']') bracket--;
-            else if (paren == 0 && bracket == 0 &&
-                     cond[i] == tok[0] && cond[i + 1] == tok[1]) {
-                g_autofree char *lhs = g_strndup(cond, i);
-                g_autofree char *rhs = g_strndup(cond + i + 2, len - i - 2);
-                if (pass == 0) {
-                    bool l_ok = true, r_ok = true;
-                    bool l_res = eval_condition_depth(lhs, cur_rip, depth + 1, &l_ok);
-                    if (l_ok && l_res) {
-                        eval_ok[0] = true;
-                        return true;
-                    }
-                    bool r_res = eval_condition_depth(rhs, cur_rip, depth + 1, &r_ok);
-                    if (r_ok && r_res) {
-                        eval_ok[0] = true;
-                        return true;
-                    }
-                    eval_ok[0] = (l_ok && r_ok);
-                    return false;
-                } else {
-                    bool l_ok = true;
-                    bool l_res = eval_condition_depth(lhs, cur_rip, depth + 1, &l_ok);
-                    if (!l_ok) {
-                        eval_ok[0] = false;
-                        return false;
-                    }
-                    if (!l_res) {
-                        eval_ok[0] = true;
-                        return false;
-                    }
-                    return eval_condition_depth(rhs, cur_rip, depth + 1, eval_ok);
-                }
-            }
-        }
-    }
-
-    if (is_wrapped_in_brackets(cond, len, '(', ')')) {
-        g_autofree char *inner = g_strndup(cond + 1, len - 2);
-        return eval_condition_depth(inner, cur_rip, depth + 1, eval_ok);
-    }
-
-    if (cond[0] == '!' && cond[1] != '=') {
-        g_autofree char *sub = g_strndup(cond + 1, len - 1);
-        bool sub_ok = true;
-        bool res = eval_condition_depth(sub, cur_rip, depth + 1, &sub_ok);
-        if (!sub_ok) {
-            eval_ok[0] = false;
-            return false;
-        }
-        return !res;
-    }
-
-    const char *ops[] = { "==", "!=", "<=", ">=", "<", ">" };
-    for (size_t o = 0; o < G_N_ELEMENTS(ops); o++) {
-        size_t op_len = strlen(ops[o]);
-        int paren = 0, bracket = 0;
-        for (size_t i = 0; i + op_len <= len; i++) {
-            char c = cond[i];
-            if (c == '(') paren++;
-            else if (c == ')') paren--;
-            else if (c == '[') bracket++;
-            else if (c == ']') bracket--;
-            else if (paren == 0 && bracket == 0 &&
-                     strncmp(cond + i, ops[o], op_len) == 0) {
-                g_autofree char *lhs_s = g_strndup(cond, i);
-                g_autofree char *rhs_s = g_strndup(cond + i + op_len, len - i - op_len);
-                uint64_t l = 0, r = 0;
-                if (!eval_expr_depth(lhs_s, cur_rip, &l, depth + 1) ||
-                    !eval_expr_depth(rhs_s, cur_rip, &r, depth + 1)) {
-                    eval_ok[0] = false;
-                    return false;
-                }
-                if (strcmp(ops[o], "==") == 0) return l == r;
-                if (strcmp(ops[o], "!=") == 0) return l != r;
-                if (strcmp(ops[o], "<=") == 0) return l <= r;
-                if (strcmp(ops[o], ">=") == 0) return l >= r;
-                if (strcmp(ops[o], "<") == 0)  return l < r;
-                if (strcmp(ops[o], ">") == 0)  return l > r;
-            }
-        }
-    }
-
-    uint64_t v = 0;
-    if (!eval_expr_depth(cond, cur_rip, &v, depth + 1)) {
-        eval_ok[0] = false;
-        return false;
-    }
-    return v != 0;
-}
-
-static bool eval_condition(const char *cond, uint64_t cur_rip, bool eval_ok[1])
-{
-    eval_ok[0] = true;
-    return eval_condition_depth(cond, cur_rip, 0, eval_ok);
+    return true;
 }
 
 static void free_peb_module_entry(gpointer data)
@@ -1342,15 +1053,12 @@ static void free_peb_module_entry(gpointer data)
     g_free(m);
 }
 
-static bool is_user_space_code_va(uint64_t addr)
+static bool is_user_mode(void)
 {
-    if (addr < 0x1000ULL) {
-        return false;
-    }
-    if (peb_cfg.guest_bits == 32) {
-        return addr < 0x80000000ULL;
-    }
-    return (addr >> 47) == 0;
+    if (!system_emulation) return true;
+    uint64_t selector, control;
+    return read_reg_u64("cs", &selector) && (selector & 3) == 3 &&
+           read_reg_u64("cr0", &control) && (control & 1);
 }
 
 static bool is_valid_peb_ptr_bits(uint64_t addr, int bits)
@@ -1364,36 +1072,16 @@ static bool is_valid_peb_ptr_bits(uint64_t addr, int bits)
     return (addr >> 47) == 0;
 }
 
-static bool read_guest_ptr_bits(uint64_t addr, int bits, uint64_t out_ptr[1])
+static bool read_guest_ptr_bits(uint64_t addr, int bits, uint64_t *result)
 {
-    size_t ptr_sz = (bits == 32) ? 4 : 8;
-    g_autoptr(GByteArray) buf = g_byte_array_new();
-    if (!qemu_plugin_read_memory_vaddr(addr, buf, ptr_sz)) {
-        return false;
-    }
-    uint64_t v = 0;
-    memcpy(&v, buf->data, ptr_sz);
-    out_ptr[0] = v;
-    return true;
+    return read_guest_value(addr, bits == 32 ? 4 : 8, result);
 }
 
-static bool read_guest_u32(uint64_t addr, uint32_t out_val[1])
+static bool read_guest_u32(uint64_t addr, uint32_t *result)
 {
-    g_autoptr(GByteArray) buf = g_byte_array_new();
-    if (!qemu_plugin_read_memory_vaddr(addr, buf, 4)) {
-        return false;
-    }
-    memcpy(out_val, buf->data, 4);
-    return true;
-}
-
-static bool read_guest_u16(uint64_t addr, uint16_t out_val[1])
-{
-    g_autoptr(GByteArray) buf = g_byte_array_new();
-    if (!qemu_plugin_read_memory_vaddr(addr, buf, 2)) {
-        return false;
-    }
-    memcpy(out_val, buf->data, 2);
+    uint64_t value;
+    if (!read_guest_value(addr, 4, &value)) return false;
+    *result = (uint32_t)value;
     return true;
 }
 
@@ -1454,23 +1142,21 @@ static void walk_peb_from_teb_into(uint64_t teb, int bits, GPtrArray *mods)
             size_of_image > 0 && size_of_image <= (uint32_t)MAX_PE_IMAGE_SIZE &&
             !lookup_module_in_array(mods, dll_base)) {
 
-            uint16_t name_len = 0, max_len = 0;
+            uint32_t lengths;
             uint64_t name_buf_ptr = 0;
             size_t buf_ptr_off = (bits == 32) ? 4 : 8;
 
-            if (read_guest_u16(entry + ldr_name_off, &name_len) &&
-                read_guest_u16(entry + ldr_name_off + 2, &max_len) &&
-                name_len > 0 && (name_len % 2) == 0 &&
+            if (!read_guest_u32(entry + ldr_name_off, &lengths)) lengths = 0;
+            uint16_t name_len = (uint16_t)lengths, max_len = (uint16_t)(lengths >> 16);
+            if (name_len > 0 && (name_len % 2) == 0 &&
                 max_len >= name_len && name_len <= 512 &&
                 read_guest_ptr_bits(entry + ldr_name_off + buf_ptr_off, bits, &name_buf_ptr) &&
                 is_valid_peb_ptr_bits(name_buf_ptr, bits)) {
 
-                g_autoptr(GByteArray) u16_buf = g_byte_array_new();
+                GByteArray *u16_buf = get_scratch_buffer();
                 if (qemu_plugin_read_memory_vaddr(name_buf_ptr, u16_buf, name_len)) {
-                    char *utf8 = g_utf16_to_utf8(
-                        (const gunichar2 *)u16_buf->data,
-                        (glong)(name_len / 2),
-                        NULL, NULL, NULL);
+                    char *utf8 = g_convert((const char *)u16_buf->data, name_len, "UTF-8",
+                                           "UTF-16LE", NULL, NULL, NULL);
                     if (utf8 && utf8[0] != '\0') {
                         PebModuleEntry *m = g_new0(PebModuleEntry, 1);
                         m->base = dll_base;
@@ -1492,6 +1178,21 @@ static void walk_peb_from_teb_into(uint64_t teb, int bits, GPtrArray *mods)
     }
 }
 
+static GPtrArray *walk_peb(void)
+{
+    GPtrArray *mods = g_ptr_array_new_with_free_func(free_peb_module_entry);
+    if (peb_cfg.guest_bits == 64) {
+        uint64_t gs = 0, kgs = 0;
+        if (read_reg_u64("gs_base", &gs)) walk_peb_from_teb_into(gs, 64, mods);
+        if (mods->len == 0 && read_reg_u64("k_gs_base", &kgs) && kgs != gs) {
+            walk_peb_from_teb_into(kgs, 64, mods);
+        }
+    }
+    uint64_t fs;
+    if (read_reg_u64("fs_base", &fs)) walk_peb_from_teb_into(fs, 32, mods);
+    return mods;
+}
+
 static char *resolve_va_via_peb(
     uint64_t target_va,
     uint64_t cr3,
@@ -1504,79 +1205,34 @@ static char *resolve_va_via_peb(
     }
 
     uint64_t cr3_key = cr3 & 0x7FFFFFFFFFFFF000ULL;
-    gint64 now_us = g_get_real_time();
-
+    bool cacheable = cr3_key && peb_cfg.ttl_us > 0;
+    g_autoptr(GPtrArray) mods = NULL;
     g_mutex_lock(&peb_cache_mutex);
-
-    if (cr3_key != peb_cached_cr3) {
-        if (peb_cached_modules) {
-            g_ptr_array_free(peb_cached_modules, TRUE);
-            peb_cached_modules = NULL;
-        }
-        peb_cached_cr3 = cr3_key;
-        peb_cached_ts_us = 0;
-    } else if (cr3_key != 0) {
-        if (peb_cached_modules) {
-            const PebModuleEntry *hit = lookup_module_in_array(peb_cached_modules, target_va);
-            if (hit) {
-                if (out_base)  out_base[0]  = hit->base;
-                if (out_rva)   out_rva[0]   = target_va - hit->base;
-                if (out_walks) out_walks[0] = peb_walk_total;
-                char *res = g_strdup(hit->name);
-                g_mutex_unlock(&peb_cache_mutex);
-                return res;
-            }
-        }
-        if (peb_cached_ts_us > 0 && (now_us - peb_cached_ts_us) < peb_cfg.ttl_us) {
-            if (out_walks) out_walks[0] = peb_walk_total;
-            g_mutex_unlock(&peb_cache_mutex);
-            return NULL;
-        }
+    gint64 now = g_get_monotonic_time();
+    if (cacheable && cr3_key == peb_cached_cr3 && now - peb_cached_ts_us < peb_cfg.ttl_us) {
+        mods = g_ptr_array_ref(peb_cached_modules);
     }
-
-    peb_walk_total++;
-    if (out_walks) out_walks[0] = peb_walk_total;
-
-    GPtrArray *mods = g_ptr_array_new_with_free_func(free_peb_module_entry);
-    if (peb_cfg.guest_bits == 64) {
-        uint64_t gs = 0, kgs = 0, fs = 0;
-        if (read_reg_u64("gs_base", &gs)) {
-            walk_peb_from_teb_into(gs, 64, mods);
-        }
-        if (mods->len == 0 && read_reg_u64("k_gs_base", &kgs) && kgs != gs) {
-            walk_peb_from_teb_into(kgs, 64, mods);
-        }
-        if (read_reg_u64("fs_base", &fs) && is_valid_peb_ptr_bits(fs, 32)) {
-            walk_peb_from_teb_into(fs, 32, mods);
-        }
-    } else {
-        uint64_t fs = 0;
-        if (read_reg_u64("fs_base", &fs)) {
-            walk_peb_from_teb_into(fs, 32, mods);
-        }
-    }
-
-    peb_cached_ts_us = now_us;
-
-    char *result_name = NULL;
-    if (mods->len > 0) {
-        if (peb_cached_modules) {
-            g_ptr_array_free(peb_cached_modules, TRUE);
-        }
-        peb_cached_modules = mods;
-
-        const PebModuleEntry *hit = lookup_module_in_array(peb_cached_modules, target_va);
-        if (hit) {
-            if (out_base) out_base[0] = hit->base;
-            if (out_rva)  out_rva[0]  = target_va - hit->base;
-            result_name = g_strdup(hit->name);
-        }
-    } else {
-        g_ptr_array_free(mods, TRUE);
-    }
-
+    *out_walks = mods ? peb_walk_total : ++peb_walk_total;
     g_mutex_unlock(&peb_cache_mutex);
-    return result_name;
+
+    if (!mods) {
+        mods = walk_peb();
+        if (cacheable) {
+            g_mutex_lock(&peb_cache_mutex);
+            if (!peb_cached_modules || now >= peb_cached_ts_us) {
+                g_clear_pointer(&peb_cached_modules, g_ptr_array_unref);
+                peb_cached_modules = g_ptr_array_ref(mods);
+                peb_cached_ts_us = now;
+                peb_cached_cr3 = cr3_key;
+            }
+            g_mutex_unlock(&peb_cache_mutex);
+        }
+    }
+    const PebModuleEntry *hit = lookup_module_in_array(mods, target_va);
+    if (!hit) return NULL;
+    *out_base = hit->base;
+    *out_rva = target_va - hit->base;
+    return g_strdup(hit->name);
 }
 
 static bool inspect_pe_header(
@@ -1587,8 +1243,8 @@ static bool inspect_pe_header(
     uint16_t num_sections[1],
     uint16_t subsystem[1])
 {
-    g_autoptr(GByteArray) dos = g_byte_array_new();
-    if (!qemu_plugin_read_memory_vaddr(base_va, dos, 0x40)) {
+    GByteArray *dos = get_scratch_buffer();
+    if (base_va > UINT64_MAX - 0x3f || !qemu_plugin_read_memory_vaddr(base_va, dos, 0x40)) {
         return false;
     }
     if (dos->data[0] != 'M' || dos->data[1] != 'Z') {
@@ -1596,15 +1252,14 @@ static bool inspect_pe_header(
     }
     uint32_t e_lfanew = 0;
     memcpy(&e_lfanew, dos->data + 0x3c, sizeof(uint32_t));
-    if (e_lfanew == 0 || e_lfanew > 0x100000) {
+    e_lfanew = GUINT32_FROM_LE(e_lfanew);
+    if (e_lfanew < 0x40 || e_lfanew > 0x100000 || base_va > UINT64_MAX - e_lfanew - 0x5f) {
         return false;
     }
 
-    g_autoptr(GByteArray) nth = g_byte_array_new();
-    if (!qemu_plugin_read_memory_vaddr(base_va + e_lfanew, nth, 0xF8)) {
-        if (!qemu_plugin_read_memory_vaddr(base_va + e_lfanew, nth, 0x60)) {
-            return false;
-        }
+    GByteArray *nth = get_scratch_buffer();
+    if (!qemu_plugin_read_memory_vaddr(base_va + e_lfanew, nth, 0x60)) {
+        return false;
     }
     if (memcmp(nth->data, "PE\0\0", 4) != 0) {
         return false;
@@ -1612,6 +1267,7 @@ static bool inspect_pe_header(
 
     uint16_t opt_magic = 0;
     memcpy(&opt_magic, nth->data + 0x18, sizeof(uint16_t));
+    opt_magic = GUINT16_FROM_LE(opt_magic);
     if (opt_magic != 0x010b && opt_magic != 0x020b) {
         return false;
     }
@@ -1621,6 +1277,10 @@ static bool inspect_pe_header(
     memcpy(num_sections, nth->data + 6, sizeof(uint16_t));
     memcpy(size_of_image, nth->data + 0x50, sizeof(uint32_t));
     memcpy(subsystem, nth->data + 0x5c, sizeof(uint16_t));
+    *machine = GUINT16_FROM_LE(*machine);
+    *num_sections = GUINT16_FROM_LE(*num_sections);
+    *size_of_image = GUINT32_FROM_LE(*size_of_image);
+    *subsystem = GUINT16_FROM_LE(*subsystem);
     return (size_of_image[0] > 0 && size_of_image[0] <= (uint32_t)MAX_PE_IMAGE_SIZE);
 }
 
@@ -1657,153 +1317,87 @@ static void capture_guest_memory(
     uint64_t va,
     size_t total_len,
     const char *filepath,
-    bool force_sync,
     DumpResult *res)
 {
     memset(res, 0, sizeof(*res));
-
+    if (!total_len || va > UINT64_MAX - (total_len - 1)) return;
     g_autoptr(GByteArray) buf = g_byte_array_new();
-    size_t page_rem = (size_t)PAGE_SIZE_FALLBACK -
-                      (size_t)(va & ((uint64_t)PAGE_SIZE_FALLBACK - 1));
-    size_t first_probe = total_len < page_rem ? total_len : page_rem;
-    if (!qemu_plugin_read_memory_vaddr(va, buf, first_probe)) {
-        return;
-    }
-
-    uint8_t *raw = g_try_malloc(total_len);
-    if (!raw) {
-        return;
-    }
-
-    size_t scan_pos = 0;
-    size_t dumped_len = 0;
-    size_t pending_zero_hole = 0;
-    size_t hole_start_off = 0;
-
-    while (scan_pos < total_len) {
-        size_t rem = total_len - scan_pos;
-        size_t req = rem > (size_t)CHUNK_SIZE ? (size_t)CHUNK_SIZE : rem;
-
-        if (qemu_plugin_read_memory_vaddr(va + scan_pos, buf, req)) {
-            if (pending_zero_hole > 0 && dumped_len > 0) {
-                memset(raw + hole_start_off, 0, pending_zero_hole);
-                record_zero_hole(res, hole_start_off, pending_zero_hole);
-                pending_zero_hole = 0;
-            }
-            memcpy(raw + scan_pos, buf->data, req);
-            scan_pos += req;
-            dumped_len = scan_pos;
+    uint8_t *raw = NULL;
+    size_t dumped_len = 0, offset = 0;
+    size_t chunk_end = 0, sub_end = 0;
+    while (offset < total_len) {
+        size_t page_left = PAGE_SIZE_FALLBACK - ((va + offset) & (PAGE_SIZE_FALLBACK - 1));
+        size_t request;
+        if (offset >= chunk_end) {
+            chunk_end = MIN(total_len, offset + CHUNK_SIZE);
+            request = chunk_end - offset;
+        } else if (offset >= sub_end) {
+            sub_end = MIN(chunk_end, offset + SUBCHUNK_SIZE);
+            request = sub_end - offset;
         } else {
-            size_t sub_pos = 0;
-            bool abort_scan = false;
-            while (sub_pos < req && !abort_scan) {
-                size_t sub_rem = req - sub_pos;
-                size_t sub_req = sub_rem > (size_t)SUBCHUNK_SIZE
-                                 ? (size_t)SUBCHUNK_SIZE : sub_rem;
-                size_t sub_base = scan_pos + sub_pos;
-
-                if (sub_req > (size_t)PAGE_SIZE_FALLBACK &&
-                    qemu_plugin_read_memory_vaddr(va + sub_base, buf, sub_req)) {
-                    if (pending_zero_hole > 0 && dumped_len > 0) {
-                        memset(raw + hole_start_off, 0, pending_zero_hole);
-                        record_zero_hole(res, hole_start_off, pending_zero_hole);
-                        pending_zero_hole = 0;
-                    }
-                    memcpy(raw + sub_base, buf->data, sub_req);
-                    sub_pos += sub_req;
-                    dumped_len = scan_pos + sub_pos;
-                    continue;
-                }
-
-                size_t page_pos = 0;
-                while (page_pos < sub_req) {
-                    size_t cur_off = sub_base + page_pos;
-                    size_t page_rem_step = (size_t)PAGE_SIZE_FALLBACK -
-                        (size_t)((va + cur_off) & ((uint64_t)PAGE_SIZE_FALLBACK - 1));
-                    size_t rem_in_sub = sub_req - page_pos;
-                    size_t step = rem_in_sub > page_rem_step ? page_rem_step : rem_in_sub;
-
-                    if (qemu_plugin_read_memory_vaddr(va + cur_off, buf, step)) {
-                        if (pending_zero_hole > 0 && dumped_len > 0) {
-                            memset(raw + hole_start_off, 0, pending_zero_hole);
-                            record_zero_hole(res, hole_start_off, pending_zero_hole);
-                            pending_zero_hole = 0;
-                        } else if (pending_zero_hole > 0 && dumped_len == 0) {
-                            abort_scan = true;
-                            break;
-                        }
-                        memcpy(raw + cur_off, buf->data, step);
-                        dumped_len = cur_off + step;
-                    } else {
-                        if (dumped_len == 0) {
-                            abort_scan = true;
-                            break;
-                        }
-                        if (pending_zero_hole == 0) {
-                            hole_start_off = cur_off;
-                        }
-                        pending_zero_hole += step;
-                        if (pending_zero_hole >= (size_t)MAX_ZERO_HOLE_LEN) {
-                            abort_scan = true;
-                            break;
-                        }
-                    }
-                    page_pos += step;
-                }
-                sub_pos += page_pos;
-            }
-            scan_pos += sub_pos;
-            if (abort_scan) {
-                break;
-            }
+            request = MIN(sub_end - offset, page_left);
         }
+        if (!qemu_plugin_read_memory_vaddr(va + offset, buf, request)) {
+            if (request > page_left) {
+                if (request <= SUBCHUNK_SIZE) sub_end = offset + request;
+                continue;
+            }
+            if (!dumped_len) break;
+            offset += request;
+            if (offset - dumped_len >= MAX_ZERO_HOLE_LEN) break;
+            continue;
+        }
+        if (request == total_len) {
+            raw = g_byte_array_free(g_steal_pointer(&buf), FALSE);
+            dumped_len = total_len;
+            break;
+        }
+        if (!raw) {
+            raw = g_try_malloc(total_len);
+            if (!raw) return;
+        }
+        if (offset > dumped_len) {
+            memset(raw + dumped_len, 0, offset - dumped_len);
+            record_zero_hole(res, dumped_len, offset - dumped_len);
+        }
+        memcpy(raw + offset, buf->data, request);
+        offset += request;
+        dumped_len = offset;
     }
-
-    if (dumped_len == 0) {
-        g_free(raw);
-        return;
-    }
-
+    if (!dumped_len) return;
     res->dumped_len = dumped_len;
     res->xxh64 = calc_xxh64(raw, dumped_len, 0);
 
     if (opt_sha256) {
-        GChecksum *csum = g_checksum_new(G_CHECKSUM_SHA256);
-        g_checksum_update(csum, raw, (gssize)dumped_len);
-        res->sha256 = g_strdup(g_checksum_get_string(csum));
-        g_checksum_free(csum);
+        res->sha256 = g_compute_checksum_for_data(G_CHECKSUM_SHA256, raw, dumped_len);
     }
     if (opt_entropy) {
         res->entropy = calc_buffer_entropy(raw, dumped_len);
     }
 
-    g_autofree char *dedup_key = g_strdup_printf("%u:%016llx",
-        anchor_id, (unsigned long long)res->xxh64);
-
-    if (dedup_enabled && seen_dumps) {
+    if (seen_dumps) {
+        g_autofree char *key = g_strdup_printf("%u:%zu:%016llx:%s", anchor_id, dumped_len,
+                                              (unsigned long long)res->xxh64,
+                                              res->sha256 ? res->sha256 : "");
         g_mutex_lock(&dedup_mutex);
-        const char *existing = g_hash_table_lookup(seen_dumps, dedup_key);
-        if (existing) {
-            res->dedup_of = g_strdup(existing);
+        DumpEntry *entry;
+        while ((entry = g_hash_table_lookup(seen_dumps, key)) && entry->pending) {
+            g_cond_wait(&dedup_done, &dedup_mutex);
+        }
+        if (entry) {
+            res->dedup_of = g_strdup(entry->basename);
             g_mutex_unlock(&dedup_mutex);
             g_free(raw);
             return;
         }
+        entry = g_new0(DumpEntry, 1);
+        entry->pending = true;
+        entry->basename = g_path_get_basename(filepath);
+        g_hash_table_insert(seen_dumps, g_strdup(key), entry);
+        res->dedup_key = g_steal_pointer(&key);
         g_mutex_unlock(&dedup_mutex);
     }
-
-    if (submit_dump_write(filepath, raw, dumped_len, force_sync)) {
-        res->queued_or_written = true;
-        if (dedup_enabled && seen_dumps) {
-            g_mutex_lock(&dedup_mutex);
-            if (!g_hash_table_lookup(seen_dumps, dedup_key)) {
-                g_hash_table_insert(seen_dumps,
-                                    g_strdup(dedup_key),
-                                    g_path_get_basename(filepath));
-            }
-            g_mutex_unlock(&dedup_mutex);
-        }
-    }
+    res->data = raw;
 }
 
 static void on_anchor_exec(unsigned int vcpu_index, void *udata)
@@ -1814,31 +1408,21 @@ static void on_anchor_exec(unsigned int vcpu_index, void *udata)
     }
     AnchorConfig *ac = &anchors[cs->anchor_id];
 
-    if (!__atomic_load_n(&ac->active, __ATOMIC_ACQUIRE)) {
-        return;
-    }
-
-    if (ac->max_count > 0 &&
-        __atomic_load_n(&ac->fire_count, __ATOMIC_RELAXED) >= ac->max_count) {
+    uint32_t bit = UINT32_C(1) << cs->anchor_id;
+    if (!(__atomic_load_n(&active_anchors, __ATOMIC_RELAXED) & bit)) {
         return;
     }
 
     const uint64_t rip = cs->insn_vaddr;
 
-    if (ac->user_only && !is_user_space_code_va(rip)) {
+    if (ac->after_sec > 0.0 && (double)(g_get_monotonic_time() - start_us) < ac->after_sec * 1e6) {
         return;
     }
 
-    if (ac->after_sec > 0.0 && run_timer) {
-        if (g_timer_elapsed(run_timer, NULL) < ac->after_sec) {
-            return;
-        }
-    }
-
-    if (ac->cond_expr) {
-        bool eval_ok = true;
-        bool cond_matched = eval_condition(ac->cond_expr, rip, &eval_ok);
-        if (!eval_ok) {
+    if (ac->user_only && !is_user_mode()) return;
+    if (ac->condition) {
+        uint64_t cond_matched;
+        if (!eval_expr(ac->condition, rip, &cond_matched)) {
             __atomic_add_fetch(&ac->cond_eval_errors, 1, __ATOMIC_RELAXED);
             return;
         }
@@ -1847,27 +1431,39 @@ static void on_anchor_exec(unsigned int vcpu_index, void *udata)
         }
     }
 
-    uint64_t attempt = 0;
-    if (ac->every_per_vcpu && vcpu_index < (unsigned int)MAX_VCPUS) {
-        attempt = __atomic_add_fetch(&ac->vcpu_attempt[vcpu_index], 1, __ATOMIC_SEQ_CST);
-    } else {
-        attempt = __atomic_add_fetch(&ac->match_attempt, 1, __ATOMIC_SEQ_CST);
-    }
-    if (ac->every_n > 1 && ((attempt - 1) % ac->every_n) != 0) {
-        return;
+    if (ac->every_n > 1) {
+        uint64_t attempt;
+        if (ac->vcpu_attempt) {
+            uint64_t *counter = qemu_plugin_scoreboard_find(ac->vcpu_attempt, vcpu_index);
+            attempt = (*counter)++;
+        } else {
+            attempt = __atomic_fetch_add(&ac->match_attempt, 1, __ATOMIC_RELAXED);
+        }
+        if (attempt % ac->every_n != 0) return;
     }
 
-    uint64_t hit_no = __atomic_add_fetch(&ac->fire_count, 1, __ATOMIC_SEQ_CST);
-    if (ac->max_count > 0 && hit_no > ac->max_count) {
-        return;
+    uint64_t hit_no;
+    if (ac->max_count) {
+        uint64_t previous = __atomic_load_n(&ac->fire_count, __ATOMIC_RELAXED);
+        do {
+            if (previous >= ac->max_count) return;
+            hit_no = previous + 1;
+        } while (!__atomic_compare_exchange_n(&ac->fire_count, &previous, hit_no, true,
+                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        if (hit_no == ac->max_count) {
+            __atomic_fetch_and(&active_anchors, ~bit, __ATOMIC_RELAXED);
+        }
+    } else {
+        hit_no = __atomic_add_fetch(&ac->fire_count, 1, __ATOMIC_RELAXED);
     }
 
     uint64_t rsp = 0, cr3 = 0;
-    read_reg_u64("rsp", &rsp);
+    if (!read_reg_u64("rsp", &rsp)) read_reg_u64("esp", &rsp);
     read_reg_u64("cr3", &cr3);
 
     gint64 ts_us = g_get_real_time();
-    g_autoptr(GString) json = g_string_new("{");
+    g_autoptr(GString) json = g_string_sized_new(ac->dump_regs ? 1024 : 384);
+    g_string_append_c(json, '{');
     g_string_append_printf(json,
         "\"ts\":%lld,\"event\":\"anchor_hit\",\"anchor\":%u,\"hit\":%llu,\"vcpu\":%u,"
         "\"rip\":\"0x%llx\",\"tb_vaddr\":\"0x%llx\",\"rsp\":\"0x%llx\",\"cr3\":\"0x%llx\"",
@@ -1915,9 +1511,10 @@ static void on_anchor_exec(unsigned int vcpu_index, void *udata)
         g_string_append(json, "}");
     }
 
-    if (ac->dumpva_expr) {
+    WriteJob *job = NULL;
+    if (ac->dumpva) {
         uint64_t dump_va = 0;
-        if (!eval_expr(ac->dumpva_expr, rip, &dump_va)) {
+        if (!eval_expr(ac->dumpva, rip, &dump_va)) {
             g_string_append(json, ",\"dump_error\":\"failed_eval_dumpva\"");
         } else {
             uint64_t dump_len = 0;
@@ -1932,8 +1529,8 @@ static void on_anchor_exec(unsigned int vcpu_index, void *udata)
                     pe_ok = false;
                     g_string_append(json, ",\"dump_error\":\"invalid_pe_header\"");
                 }
-            } else if (ac->dumplen_expr) {
-                if (!eval_expr(ac->dumplen_expr, rip, &dump_len)) {
+            } else if (ac->dumplen) {
+                if (!eval_expr(ac->dumplen, rip, &dump_len)) {
                     pe_ok = false;
                     g_string_append(json, ",\"dump_error\":\"failed_eval_dumplen\"");
                 } else if (dump_len == 0 || dump_len > (uint64_t)MAX_PE_IMAGE_SIZE) {
@@ -1949,20 +1546,21 @@ static void on_anchor_exec(unsigned int vcpu_index, void *udata)
                     dir, cs->anchor_id, (unsigned long long)hit_no,
                     vcpu_index, (unsigned long long)dump_va, (long long)ts_us);
 
-                bool force_sync = ac->pause_on_hit || ac->exit_on_hit || opt_fsync_every;
                 DumpResult dres;
-                capture_guest_memory(cs->anchor_id, dump_va, (size_t)dump_len, fname, force_sync, &dres);
+                capture_guest_memory(cs->anchor_id, dump_va, (size_t)dump_len, fname, &dres);
 
                 if (ac->mode == MODE_PE && dres.dumped_len > 0) {
                     g_string_append_printf(json,
                         ",\"pe\":{\"magic\":\"0x%x\",\"machine\":\"0x%x\","
                         "\"sections\":%u,\"subsystem\":%u,\"size_of_image\":%u",
                         magic, machine, sections, subsys, (uint32_t)dump_len);
-                    if (opt_entropy) {
-                        char ent_buf[32];
-                        g_ascii_formatd(ent_buf, sizeof(ent_buf), "%.4f", dres.entropy);
-                        g_string_append_printf(json, ",\"entropy\":%s", ent_buf);
-                    }
+                }
+                if (opt_entropy && dres.dumped_len) {
+                    char ent_buf[32];
+                    g_ascii_formatd(ent_buf, sizeof(ent_buf), "%.4f", dres.entropy);
+                    g_string_append_printf(json, ",\"entropy\":%s", ent_buf);
+                }
+                if (ac->mode == MODE_PE && dres.dumped_len) {
                     g_string_append_c(json, '}');
                 }
 
@@ -1988,35 +1586,24 @@ static void on_anchor_exec(unsigned int vcpu_index, void *udata)
                         ",\"dump_va\":\"0x%llx\",\"req_len\":%llu,\"dumped_len\":0,"
                         "\"stored\":false,\"dump_error\":\"read_memory_failed\"",
                         (unsigned long long)dump_va, (unsigned long long)dump_len);
-                } else if (!dres.dedup_of && !dres.queued_or_written) {
-                    g_string_append_printf(json,
-                        ",\"dump_va\":\"0x%llx\",\"req_len\":%llu,\"dumped_len\":0,"
-                        "\"stored\":false,\"dump_error\":\"write_file_failed\"",
-                        (unsigned long long)dump_va, (unsigned long long)dump_len);
-                } else if (dres.dedup_of) {
-                    g_string_append_printf(json,
-                        ",\"dump_va\":\"0x%llx\",\"req_len\":%llu,\"dumped_len\":0,"
-                        "\"stored\":false,\"xxh64\":\"0x%016llx\"",
-                        (unsigned long long)dump_va, (unsigned long long)dump_len,
-                        (unsigned long long)dres.xxh64);
-                    if (dres.sha256) {
-                        g_string_append_printf(json, ",\"sha256\":\"%s\"", dres.sha256);
-                    }
-                    g_string_append(json, ",\"dedup_skipped\":true,\"dedup_of\":\"");
-                    append_json_escaped(json, dres.dedup_of);
-                    g_string_append_c(json, '"');
                 } else {
                     g_string_append_printf(json,
-                        ",\"dump_va\":\"0x%llx\",\"req_len\":%llu,\"dumped_len\":%zu,"
-                        "\"stored\":true,\"xxh64\":\"0x%016llx\"",
+                        ",\"dump_va\":\"0x%llx\",\"req_len\":%llu,\"xxh64\":\"0x%016llx\"",
                         (unsigned long long)dump_va, (unsigned long long)dump_len,
-                        dres.dumped_len, (unsigned long long)dres.xxh64);
-                    if (dres.sha256) {
-                        g_string_append_printf(json, ",\"sha256\":\"%s\"", dres.sha256);
+                        (unsigned long long)dres.xxh64);
+                    if (dres.sha256) g_string_append_printf(json, ",\"sha256\":\"%s\"", dres.sha256);
+                    if (dres.dedup_of) {
+                        g_string_append(json, ",\"dumped_len\":0,\"stored\":false,\"dedup_skipped\":true,\"dedup_of\":\"");
+                        append_json_escaped(json, dres.dedup_of);
+                        g_string_append_c(json, '"');
+                    } else {
+                        job = g_new0(WriteJob, 1);
+                        job->data = dres.data;
+                        job->len = dres.dumped_len;
+                        job->filepath = g_steal_pointer(&fname);
+                        job->dedup_key = dres.dedup_key;
+                        job->notify = ac->pause_on_hit;
                     }
-                    g_string_append(json, ",\"dump_path\":\"");
-                    append_json_escaped(json, fname);
-                    g_string_append_c(json, '"');
                 }
 
                 g_free(dres.sha256);
@@ -2025,16 +1612,17 @@ static void on_anchor_exec(unsigned int vcpu_index, void *udata)
         }
     }
 
-    g_string_append(json, "}");
-
     if (ac->pause_on_hit || ac->exit_on_hit) {
         flush_writer_queue();
     }
 
-    log_json_line(json->str);
-
-    if (ac->pause_on_hit) {
-        notify_external_orchestrator(json->str);
+    if (job) {
+        job->json = g_steal_pointer(&json);
+        submit_dump_write(job, ac->pause_on_hit || ac->exit_on_hit || opt_fsync_every);
+    } else {
+        g_string_append_c(json, '}');
+        log_json_line(json->str);
+        if (ac->pause_on_hit) notify_external_orchestrator(json->str);
     }
 
     if (ac->exit_on_hit) {
@@ -2046,31 +1634,6 @@ static void on_anchor_exec(unsigned int vcpu_index, void *udata)
         g_mutex_unlock(&log_mutex);
         _exit(0);
     }
-}
-
-static CallsiteData *get_or_create_callsite(
-    uint32_t anchor_id,
-    struct qemu_plugin_insn *insn,
-    uint64_t insn_vaddr,
-    uint64_t tb_vaddr)
-{
-    g_autofree char *key = g_strdup_printf("%u:%llx:%llx",
-        anchor_id, (unsigned long long)insn_vaddr, (unsigned long long)tb_vaddr);
-
-    g_mutex_lock(&callsite_mutex);
-    CallsiteData *cs = g_hash_table_lookup(callsite_pool, key);
-    if (!cs) {
-        cs = g_new0(CallsiteData, 1);
-        cs->anchor_id  = anchor_id;
-        cs->insn_vaddr = insn_vaddr;
-        cs->tb_vaddr   = tb_vaddr;
-        cs->disas      = qemu_plugin_insn_disas(insn);
-        const char *sym = qemu_plugin_insn_symbol(insn);
-        cs->symbol     = sym ? g_strdup(sym) : NULL;
-        g_hash_table_insert(callsite_pool, g_strdup(key), cs);
-    }
-    g_mutex_unlock(&callsite_mutex);
-    return cs;
 }
 
 static void free_callsite_data(gpointer data)
@@ -2088,99 +1651,170 @@ static bool match_masked(
     const uint8_t mask[],
     size_t len)
 {
-    for (size_t i = 0; i < len; i++) {
-        if ((buf[i] & mask[i]) != (sig[i] & mask[i])) {
+    for (size_t i = 1; i < len; i++) {
+        if ((buf[i] & mask[i]) != sig[i]) {
             return false;
         }
     }
     return true;
 }
 
+static guint callsite_hash(gconstpointer key)
+{
+    const CallsiteData *site = key;
+    return (guint)(site->insn_vaddr * 31 + site->tb_vaddr) ^ site->anchor_id;
+}
+
+static gboolean same_callsite(gconstpointer first, gconstpointer second)
+{
+    const CallsiteData *left = first, *right = second;
+    return left->anchor_id == right->anchor_id && left->insn_vaddr == right->insn_vaddr &&
+           left->tb_vaddr == right->tb_vaddr && left->size == right->size &&
+           memcmp(left->bytes, right->bytes, left->size) == 0;
+}
+
+static void flush_callsites(void *userdata)
+{
+    (void)userdata;
+    g_hash_table_remove_all(callsite_pool);
+}
+
+static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, uint64_t tb_addr,
+                                uint32_t active, const uint8_t *bytes, size_t available)
+{
+    uint32_t candidates = by_address[addr & 255];
+    if (available) candidates |= by_first_byte[bytes[0]];
+    candidates &= active;
+    while (candidates) {
+        unsigned index = (unsigned)__builtin_ctz(candidates);
+        candidates &= candidates - 1;
+        const AnchorConfig *anchor = &anchors[index];
+        if (anchor->use_va) {
+            if (anchor->target_va != addr) continue;
+        } else if (available < anchor->sig_len ||
+                   !match_masked(bytes, anchor->sig, anchor->mask, anchor->sig_len)) {
+            continue;
+        }
+
+        CallsiteData key = { .anchor_id = index, .insn_vaddr = addr, .tb_vaddr = tb_addr };
+        key.size = qemu_plugin_insn_data(insn, key.bytes, sizeof(key.bytes));
+        g_mutex_lock(&callsite_mutex);
+        CallsiteData *site = g_hash_table_lookup(callsite_pool, &key);
+        if (!site) {
+            site = g_new(CallsiteData, 1);
+            *site = key;
+            site->disas = qemu_plugin_insn_disas(insn);
+            site->symbol = g_strdup(qemu_plugin_insn_symbol(insn));
+            g_hash_table_insert(callsite_pool, site, site);
+        }
+        g_mutex_unlock(&callsite_mutex);
+        qemu_plugin_register_vcpu_insn_exec_cb(insn, on_anchor_exec, QEMU_PLUGIN_CB_R_REGS, site);
+    }
+}
+
+typedef struct {
+    struct qemu_plugin_insn *insn;
+    uint64_t addr;
+    size_t offset;
+} InsnInfo;
+
+static void scan_signatures(struct qemu_plugin_tb *tb, size_t count, uint64_t tb_addr, uint32_t active)
+{
+    InsnInfo stack_info[STACK_TB_INSNS];
+    uint8_t stack_bytes[STACK_TB_INSNS * 16];
+    g_autofree InsnInfo *heap_info = count > STACK_TB_INSNS ? g_new(InsnInfo, count) : NULL;
+    g_autofree uint8_t *heap_bytes = count > STACK_TB_INSNS ? g_malloc_n(count, 16) : NULL;
+    InsnInfo *info = heap_info ? heap_info : stack_info;
+    uint8_t *bytes = heap_bytes ? heap_bytes : stack_bytes;
+    size_t first = 0, used = 0;
+    for (size_t index = 0; index < count; index++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, index);
+        uint64_t addr = qemu_plugin_insn_vaddr(insn);
+        if (index > first && addr != info[first].addr + used) {
+            for (size_t pos = first; pos < index; pos++) {
+                register_candidates(info[pos].insn, info[pos].addr, tb_addr, active,
+                                    bytes + info[pos].offset, used - info[pos].offset);
+            }
+            first = index;
+            used = 0;
+        }
+        info[index] = (InsnInfo){ insn, addr, used };
+        used += qemu_plugin_insn_data(insn, bytes + used, 16);
+    }
+    for (size_t pos = first; pos < count; pos++) {
+        register_candidates(info[pos].insn, info[pos].addr, tb_addr, active,
+                            bytes + info[pos].offset, used - info[pos].offset);
+    }
+}
+
 static void vcpu_tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
 {
     (void)userdata;
-    size_t n_insns = qemu_plugin_tb_n_insns(tb);
-    if (n_insns == 0) return;
-
-    uint64_t tb_vaddr = qemu_plugin_tb_vaddr(tb);
-
-    size_t stack_offsets[STACK_TB_INSNS];
-    uint64_t stack_vaddrs[STACK_TB_INSNS];
-    uint8_t stack_bytes[STACK_TB_INSNS << 4];
-
-    size_t *insn_offsets = (n_insns <= (size_t)STACK_TB_INSNS) ? stack_offsets : g_new(size_t, n_insns);
-    uint64_t *insn_vaddrs = (n_insns <= (size_t)STACK_TB_INSNS) ? stack_vaddrs : g_new(uint64_t, n_insns);
-    size_t bytes_cap = (n_insns <= (size_t)STACK_TB_INSNS) ? sizeof(stack_bytes) : (n_insns << 4);
-    uint8_t *tb_bytes = (n_insns <= (size_t)STACK_TB_INSNS) ? stack_bytes : g_malloc(bytes_cap);
-    size_t tb_bytes_len = 0;
-
-    for (size_t i = 0; i < n_insns; i++) {
-        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
-        insn_offsets[i] = tb_bytes_len;
-        insn_vaddrs[i]  = qemu_plugin_insn_vaddr(insn);
-
-        uint8_t ibuf[32];
-        size_t sz = qemu_plugin_insn_data(insn, ibuf, sizeof(ibuf));
-        if (sz > 0 && (tb_bytes_len + sz) <= bytes_cap) {
-            memcpy(tb_bytes + tb_bytes_len, ibuf, sz);
-            tb_bytes_len += sz;
+    uint32_t active = __atomic_load_n(&active_anchors, __ATOMIC_RELAXED);
+    if (!active) return;
+    size_t count = qemu_plugin_tb_n_insns(tb);
+    uint64_t tb_addr = qemu_plugin_tb_vaddr(tb);
+    if (active & signature_anchors) {
+        scan_signatures(tb, count, tb_addr, active);
+        return;
+    }
+    for (size_t index = 0; index < count; index++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, index);
+        uint64_t addr = qemu_plugin_insn_vaddr(insn);
+        if (by_address[addr & 255] & active) {
+            register_candidates(insn, addr, tb_addr, active, NULL, 0);
         }
     }
+}
 
-    for (size_t i = 0; i < n_insns; i++) {
-        size_t off   = insn_offsets[i];
-        size_t avail = tb_bytes_len - off;
-        uint64_t ivaddr = insn_vaddrs[i];
-
-        for (int a = 0; a < num_anchors; a++) {
-            AnchorConfig *ac = &anchors[a];
-            if (!__atomic_load_n(&ac->active, __ATOMIC_ACQUIRE)) continue;
-
-            if (ac->user_only && !is_user_space_code_va(ivaddr)) {
-                continue;
-            }
-
-            bool matched = false;
-            if (ac->use_va && ivaddr == ac->target_va) {
-                matched = true;
-            } else if (ac->use_sig && ac->sig_len > 0 && avail >= ac->sig_len) {
-                if (((tb_bytes[off] & ac->mask[0]) == (ac->sig[0] & ac->mask[0])) &&
-                    match_masked(tb_bytes + off, ac->sig, ac->mask, ac->sig_len)) {
-                    matched = true;
-                }
-            }
-
-            if (matched) {
-                struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
-                CallsiteData *cs = get_or_create_callsite((uint32_t)a, insn, ivaddr, tb_vaddr);
-                qemu_plugin_register_vcpu_insn_exec_cb(
-                    insn, on_anchor_exec, QEMU_PLUGIN_CB_R_REGS, cs);
+static void index_anchor(AnchorConfig *anchor)
+{
+    uint32_t bit = UINT32_C(1) << anchor->id;
+    active_anchors |= bit;
+    if (anchor->use_va) {
+        by_address[anchor->target_va & 255] |= bit;
+    } else {
+        signature_anchors |= bit;
+        if (anchor->mask[0]) {
+            by_first_byte[anchor->sig[0]] |= bit;
+        } else {
+            for (size_t byte = 0; byte < G_N_ELEMENTS(by_first_byte); byte++) {
+                by_first_byte[byte] |= bit;
             }
         }
     }
-
-    if (n_insns > (size_t)STACK_TB_INSNS) {
-        g_free(insn_offsets);
-        g_free(insn_vaddrs);
-        g_free(tb_bytes);
+    if (anchor->every_per_vcpu && anchor->every_n > 1) {
+        anchor->vcpu_attempt = qemu_plugin_scoreboard_new(sizeof(uint64_t));
     }
+}
+
+static void free_config(void)
+{
+    for (int index = 0; index < num_anchors; index++) {
+        AnchorConfig *anchor = &anchors[index];
+        g_free(anchor->dumpva_expr);
+        g_free(anchor->dumplen_expr);
+        g_free(anchor->cond_expr);
+        free_expr(anchor->dumpva);
+        free_expr(anchor->dumplen);
+        free_expr(anchor->condition);
+    }
+    num_anchors = 0;
+    g_clear_pointer(&dump_dir, g_free);
+    g_clear_pointer(&log_path, g_free);
+    g_clear_pointer(&notify_sock_path, g_free);
 }
 
 static void plugin_atexit_cb(void *userdata)
 {
     (void)userdata;
 
-    for (int a = 0; a < num_anchors; a++) {
-        __atomic_store_n(&anchors[a].active, false, __ATOMIC_RELEASE);
-    }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&active_anchors, 0, __ATOMIC_RELAXED);
 
     if (g_atomic_int_get(&writer_running)) {
         flush_writer_queue();
-        WriteJob *stop_job = g_new0(WriteJob, 1);
-        stop_job->is_stop_sentinel = true;
         g_mutex_lock(&writer_mutex);
-        g_queue_push_tail(&writer_queue, stop_job);
+        g_queue_push_tail(&writer_queue, NULL);
         g_cond_signal(&writer_cond);
         g_mutex_unlock(&writer_mutex);
         g_thread_join(writer_thread);
@@ -2198,12 +1832,7 @@ static void plugin_atexit_cb(void *userdata)
         g_string_append_printf(exit_json, "%s{\"id\":%d,\"hits\":%llu,\"cond_eval_errors\":%llu}",
                                a == 0 ? "" : ",", a,
                                (unsigned long long)fires, (unsigned long long)cerrs);
-        g_free(ac->dumpva_expr);
-        ac->dumpva_expr = NULL;
-        g_free(ac->dumplen_expr);
-        ac->dumplen_expr = NULL;
-        g_free(ac->cond_expr);
-        ac->cond_expr = NULL;
+        if (ac->vcpu_attempt) qemu_plugin_scoreboard_free(ac->vcpu_attempt);
     }
     g_string_append(exit_json, "]}");
     log_json_line(exit_json->str);
@@ -2242,22 +1871,9 @@ static void plugin_atexit_cb(void *userdata)
         g_ptr_array_free(dump_reg_list, TRUE);
         dump_reg_list = NULL;
     }
-    if (reg_list) {
-        g_ptr_array_free(reg_list, TRUE);
-        reg_list = NULL;
-    }
     g_mutex_unlock(&reg_init_mutex);
 
-    if (run_timer) {
-        g_timer_destroy(run_timer);
-        run_timer = NULL;
-    }
-    g_free(dump_dir);
-    dump_dir = NULL;
-    g_free(log_path);
-    log_path = NULL;
-    g_free(notify_sock_path);
-    notify_sock_path = NULL;
+    free_config();
 }
 
 static bool parse_bool_opt(const char *val, bool out[1])
@@ -2278,7 +1894,7 @@ static bool parse_bool_opt(const char *val, bool out[1])
 
 static bool parse_u64_opt(const char *val, uint64_t out[1])
 {
-    if (!val || val[0] == '\0') return false;
+    if (!val || !g_ascii_isdigit(val[0])) return false;
     char *endptr = NULL;
     errno = 0;
     uint64_t v = g_ascii_strtoull(val, &endptr, 0);
@@ -2309,11 +1925,11 @@ static bool parse_double_opt(const char *val, double out[1])
     }
     if (g_ascii_strcasecmp(endptr, "m") == 0 || g_ascii_strcasecmp(endptr, "min") == 0) {
         out[0] = v * 60.0;
-        return true;
+        return isfinite(out[0]);
     }
     if (g_ascii_strcasecmp(endptr, "h") == 0) {
         out[0] = v * 3600.0;
-        return true;
+        return isfinite(out[0]);
     }
     return false;
 }
@@ -2326,7 +1942,6 @@ static AnchorConfig *alloc_new_anchor(void)
     AnchorConfig *ac = &anchors[num_anchors];
     memset(ac, 0, sizeof(*ac));
     ac->id        = num_anchors++;
-    ac->active    = true;
     ac->dump_regs = true;
     ac->max_count = 1;
     ac->every_n   = 1;
@@ -2366,17 +1981,18 @@ static void apply_guest_bits_preset(int bits)
     }
 }
 
-QEMU_PLUGIN_EXPORT int qemu_plugin_install(
-    qemu_plugin_id_t id,
-    const qemu_info_t *info,
-    int argc,
-    char **argv)
+static int parse_options(int argc, char **argv)
 {
-    (void)info;
-    run_timer     = g_timer_new();
-    callsite_pool = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free_callsite_data);
-    seen_dumps    = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-
+    for (int index = 0; index < argc; index++) {
+        if (!g_str_has_prefix(argv[index], "guest_bits=")) continue;
+        uint64_t bits;
+        const char *value = argv[index] + strlen("guest_bits=");
+        if (!parse_u64_opt(value, &bits) || (bits != 32 && bits != 64)) {
+            fprintf(stderr, "[anchor] guest_bits must be 32 or 64, got %s\n", value);
+            return -1;
+        }
+        apply_guest_bits_preset((int)bits);
+    }
     for (int i = 0; i < argc; i++) {
         char *opt = argv[i];
         char *eq = strchr(opt, '=');
@@ -2391,7 +2007,6 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         if (g_strcmp0(key, "dumpdir") == 0) {
             g_free(dump_dir);
             dump_dir = g_strdup(val);
-            g_mkdir_with_parents(dump_dir, 0755);
         } else if (g_strcmp0(key, "out") == 0) {
             g_free(log_path);
             log_path = g_strdup(val);
@@ -2436,7 +2051,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
             }
         } else if (g_strcmp0(key, "peb_ttl") == 0) {
             double ttl_s = 0.0;
-            if (!parse_double_opt(val, &ttl_s)) {
+            if (!parse_double_opt(val, &ttl_s) || ttl_s * 1e6 >= 0x1p63) {
                 fprintf(stderr,
                         "[anchor] Invalid peb_ttl=%s (allowed suffixes: ms, s, sec, m, min, h)\n",
                         val);
@@ -2444,12 +2059,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
             }
             peb_cfg.ttl_us = (gint64)(ttl_s * 1000000.0);
         } else if (g_strcmp0(key, "guest_bits") == 0) {
-            uint64_t bits = 0;
-            if (!parse_u64_opt(val, &bits) || (bits != 32 && bits != 64)) {
-                fprintf(stderr, "[anchor] guest_bits must be 32 or 64, got %s\n", val);
-                return -1;
-            }
-            apply_guest_bits_preset((int)bits);
+            continue;
         } else if (g_strcmp0(key, "teb_peb_off") == 0) {
             if (!parse_u64_opt(val, &peb_cfg.teb_peb_off)) return -1;
         } else if (g_strcmp0(key, "peb_ldr_off") == 0) {
@@ -2542,11 +2152,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
             }
         } else if (g_strcmp0(key, "every") == 0) {
             AnchorConfig *ac = current_or_new_anchor(false);
-            if (!parse_u64_opt(val, &ac->every_n)) {
+            if (!parse_u64_opt(val, &ac->every_n) || !ac->every_n) {
                 fprintf(stderr, "[anchor] Invalid every=%s\n", val);
                 return -1;
             }
-            if (ac->every_n == 0) ac->every_n = 1;
         } else if (g_strcmp0(key, "every_per_vcpu") == 0) {
             AnchorConfig *ac = current_or_new_anchor(false);
             if (!parse_bool_opt(val, &ac->every_per_vcpu)) {
@@ -2590,7 +2199,6 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
 
     for (int a = 0; a < num_anchors; a++) {
         AnchorConfig *ac = &anchors[a];
-        if (!ac->active) continue;
         if (!ac->use_sig && !ac->use_va) {
             fprintf(stderr, "[anchor] Anchor #%d has no trigger (sig= or va= required)\n", a);
             return -1;
@@ -2604,65 +2212,21 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
             fprintf(stderr, "[anchor] Anchor #%d specifies dump mode/length without dumpva=\n", a);
             return -1;
         }
-
-        if (ac->dumpva_expr) {
-            char *err = NULL;
-            bool warn_mix = false;
-            if (!validate_expr_syntax(ac->dumpva_expr, 0, &warn_mix, &err)) {
-                fprintf(stderr, "[anchor] Anchor #%d invalid dumpva='%s': %s\n",
-                        a, ac->dumpva_expr, err ? err : "syntax error");
-                g_free(err);
-                return -1;
-            }
-            if (warn_mix) {
-                fprintf(stderr,
-                        "[anchor] warn: anchor #%d dumpva='%s': +/- bind tighter than &|^, add parens\n",
-                        a, ac->dumpva_expr);
-            }
-        }
-
-        if (ac->dumplen_expr) {
-            char *err = NULL;
-            bool warn_mix = false;
-            if (!validate_expr_syntax(ac->dumplen_expr, 0, &warn_mix, &err)) {
-                fprintf(stderr, "[anchor] Anchor #%d invalid dumplen='%s': %s\n",
-                        a, ac->dumplen_expr, err ? err : "syntax error");
-                g_free(err);
-                return -1;
-            }
-            if (warn_mix) {
-                fprintf(stderr,
-                        "[anchor] warn: anchor #%d dumplen='%s': +/- bind tighter than &|^, add parens\n",
-                        a, ac->dumplen_expr);
-            }
-        }
-
-        if (ac->cond_expr) {
-            char *err = NULL;
-            bool warn_neg = false, warn_mix = false;
-            if (!validate_cond_syntax(ac->cond_expr, 0, &warn_neg, &warn_mix, &err)) {
-                fprintf(stderr, "[anchor] Anchor #%d invalid cond='%s': %s\n",
-                        a, ac->cond_expr, err ? err : "syntax error");
-                g_free(err);
-                return -1;
-            }
-            if (warn_neg) {
-                fprintf(stderr,
-                        "[anchor] warn: anchor #%d cond='%s': negative literal, compare is unsigned u64\n",
-                        a, ac->cond_expr);
-            }
-            if (warn_mix) {
-                fprintf(stderr,
-                        "[anchor] warn: anchor #%d cond='%s': +/- bind tighter than &|^, add parens\n",
-                        a, ac->cond_expr);
-            }
-        }
+        if (!compile_expr(a, "dumpva", ac->dumpva_expr, &ac->dumpva) ||
+            !compile_expr(a, "dumplen", ac->dumplen_expr, &ac->dumplen) ||
+            !compile_expr(a, "cond", ac->cond_expr, &ac->condition)) return -1;
     }
 
+    if (dump_dir && (!*dump_dir || g_mkdir_with_parents(dump_dir, 0700) != 0)) {
+        fprintf(stderr, "[anchor] Cannot create dump directory '%s': %s\n", dump_dir,
+                *dump_dir ? strerror(errno) : "empty path");
+        return -1;
+    }
     if (log_path) {
         g_autofree char *parent = g_path_get_dirname(log_path);
-        if (parent && g_strcmp0(parent, ".") != 0) {
-            g_mkdir_with_parents(parent, 0755);
+        if (g_mkdir_with_parents(parent, 0700) != 0) {
+            fprintf(stderr, "[anchor] Cannot create log directory %s: %s\n", parent, strerror(errno));
+            return -1;
         }
         log_fp = fopen(log_path, "w");
         if (!log_fp) {
@@ -2671,7 +2235,36 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         }
     }
 
-    if (opt_async_write) {
+    return 0;
+}
+
+QEMU_PLUGIN_EXPORT int qemu_plugin_install(
+    qemu_plugin_id_t id,
+    const qemu_info_t *info,
+    int argc,
+    char **argv)
+{
+    system_emulation = info->system_emulation;
+    if (!strcmp(info->target_name, "i386")) {
+        apply_guest_bits_preset(32);
+    } else if (strcmp(info->target_name, "x86_64")) {
+        fprintf(stderr, "[anchor] Unsupported target: %s\n", info->target_name);
+        return -1;
+    }
+    if (parse_options(argc, argv) != 0) {
+        free_config();
+        return -1;
+    }
+    start_us = g_get_monotonic_time();
+    callsite_pool = g_hash_table_new_full(callsite_hash, same_callsite, NULL, free_callsite_data);
+    bool needs_writer = false;
+    for (int index = 0; index < num_anchors; index++) {
+        AnchorConfig *anchor = &anchors[index];
+        index_anchor(anchor);
+        if (anchor->dumpva && !anchor->pause_on_hit && !anchor->exit_on_hit) needs_writer = true;
+    }
+    if (dedup_enabled) seen_dumps = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free_dump_entry);
+    if (opt_async_write && needs_writer && !opt_fsync_every) {
         g_atomic_int_set(&writer_running, 1);
         writer_thread = g_thread_new("anchor-writer", writer_thread_func, NULL);
     }
@@ -2687,6 +2280,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
 
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init_cb, NULL);
     qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans_cb, NULL);
+    qemu_plugin_register_flush_cb(id, flush_callsites, NULL);
     qemu_plugin_register_atexit_cb(id, plugin_atexit_cb, NULL);
 
     return 0;
