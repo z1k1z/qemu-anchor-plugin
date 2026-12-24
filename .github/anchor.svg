@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="208" viewBox="0 0 1200 208" role="img" aria-labelledby="title desc">
+  <title id="title">qemu-anchor-plugin</title>
+  <desc id="desc">Якорь на инструкции nop по адресу 0x40100f в тесте loop.s</desc>
+  <defs>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse" x="6" y="7">
+      <circle cx="1" cy="1" r="1.2" fill="#33475a"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="208" rx="16" fill="#0d1722"/>
+  <rect x="22" y="23" width="147" height="162" fill="url(#grid)"/>
+  <g stroke="#69e1bc" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <circle cx="95" cy="63" r="14"/>
+    <path d="M95 77v80M69 94h52M48 117q4 30 47 40 43-10 47-40"/>
+    <path d="m38 130 10-16 16 10m62 0 16-10 10 16"/>
+  </g>
+  <g font-family="'DejaVu Sans Mono', 'Liberation Mono', monospace">
+    <text x="190" y="103" font-size="37" font-weight="bold" letter-spacing="-1.2" fill="#f3f6fa">qemu-<tspan fill="#69e1bc">anchor</tspan>-plugin</text>
+    <text x="192" y="143" font-size="19" letter-spacing="1.5" fill="#a5b8ca">TCG  /  i386  /  x86_64</text>
+    <path d="M612 38v132" stroke="#304050" stroke-width="2"/>
+    <g font-size="19" fill="#8ca3b8">
+      <text x="670" y="55">0040100a<tspan x="790">bf 00 40 40 00</tspan><tspan x="961" fill="#bdcbd8">mov edi, 0x404000</tspan></text>
+      <rect x="641" y="70" width="532" height="38" rx="5" fill="#163a3a"/>
+      <path d="M651 81v16l10-8z" fill="#69e1bc"/>
+      <text x="670" y="96" fill="#7ef2ca" font-weight="bold">0040100f<tspan x="790">90</tspan><tspan x="961">nop</tspan></text>
+      <text x="1156" y="95" text-anchor="end" font-size="16" fill="#7ef2ca">RIP</text>
+      <text x="670" y="136">00401010<tspan x="790">66 87 db</tspan><tspan x="961" fill="#bdcbd8">xchg bx, bx</tspan></text>
+      <text x="670" y="173">00401013<tspan x="790">ff c9</tspan><tspan x="961" fill="#bdcbd8">dec ecx</tspan></text>
+    </g>
+  </g>
+</svg>
