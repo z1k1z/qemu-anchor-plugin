@@ -1,0 +1,42 @@
+name: QEMU
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: ${{ matrix.compiler }} · zstd ${{ matrix.zstd }}
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            zstd: 'ON'
+          - compiler: clang
+            zstd: 'OFF'
+    steps:
+      - name: Install build tools and QEMU
+        run: |
+          pacman -Syu --noconfirm --needed git gcc clang binutils cmake ninja pkgconf \
+            glib2 python zstd qemu-common qemu-system-x86 qemu-system-x86-firmware qemu-user
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          CC: ${{ matrix.compiler }}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DANCHOR_WITH_ZSTD=${{ matrix.zstd }}
+          cmake --build build
+      - name: Run both QEMU test suites
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^anchor-user$'
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^anchor-system$'

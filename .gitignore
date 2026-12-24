@@ -2,3 +2,12 @@
 *.o
 /dumps/
 *.jsonl
+/.idea/
+/cmake-build-*/
+/build/
+/build-*/
+/compile_commands.json
+__pycache__/
+*.pyc
+/*.sock
+/anchor[0-9]*-vcpu*.bin*
