@@ -6,8 +6,11 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 
-const profile = await fs.mkdtemp(resolve('firefox-'));
-const downloads = resolve(profile, 'downloads');
+// The Actions container's HOME belongs to the host runner, not the test user.
+const home = await fs.mkdtemp(resolve('firefox-'));
+const profile = resolve(home, 'profile');
+const downloads = resolve(home, 'downloads');
+await fs.mkdir(profile);
 await fs.mkdir(downloads);
 const prefs = {
   'browser.download.folderList': 2,
@@ -23,7 +26,10 @@ const prefs = {
 await fs.writeFile(resolve(profile, 'user.js'), Object.entries(prefs).map(([k, v]) =>
   'user_pref(' + JSON.stringify(k) + ', ' + JSON.stringify(v) + ');').join('\n'));
 const ff = spawn('firefox', ['--headless', '--no-remote', '--profile', profile,
-                             '--remote-debugging-port', '0', 'about:blank']);
+                             '--remote-debugging-port', '0', 'about:blank'], {
+  env: {...process.env, HOME: home, XDG_CACHE_HOME: resolve(home, '.cache'),
+        XDG_CONFIG_HOME: resolve(home, '.config'), XDG_DATA_HOME: resolve(home, '.local/share')}
+});
 process.on('exit', () => ff.kill());
 setTimeout(() => { ff.kill(); process.exit(1); }, 40000).unref();
 const address = await new Promise((ok, fail) => {
