@@ -11,3 +11,5 @@ __pycache__/
 *.pyc
 /*.sock
 /anchor[0-9]*-vcpu*.bin*
+/anchor-check
+/report.html

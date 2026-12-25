@@ -1,0 +1,159 @@
+// Real file:// smoke test. Run through tests/check.py --browser in its private directory.
+import { strict as assert } from 'node:assert';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { setTimeout as wait } from 'node:timers/promises';
+
+const profile = await fs.mkdtemp(resolve('firefox-'));
+const downloads = resolve(profile, 'downloads');
+await fs.mkdir(downloads);
+const prefs = {
+  'browser.download.folderList': 2,
+  'browser.download.dir': downloads,
+  'browser.download.useDownloadDir': true,
+  'browser.helperApps.neverAsk.saveToDisk': 'application/octet-stream',
+  'browser.download.always_ask_before_handling_new_types': false,
+  'browser.shell.checkDefaultBrowser': false,
+  'browser.newtabpage.enabled': false,
+  'browser.startup.homepage_override.mstone': 'ignore',
+  'network.offline': true
+};
+await fs.writeFile(resolve(profile, 'user.js'), Object.entries(prefs).map(([k, v]) =>
+  'user_pref(' + JSON.stringify(k) + ', ' + JSON.stringify(v) + ');').join('\n'));
+const ff = spawn('firefox', ['--headless', '--no-remote', '--profile', profile,
+                             '--remote-debugging-port', '0', 'about:blank']);
+process.on('exit', () => ff.kill());
+setTimeout(() => { ff.kill(); process.exit(1); }, 40000).unref();
+const address = await new Promise((ok, fail) => {
+  let log = '';
+  function read(chunk) {
+    log += chunk;
+    const match = log.match(/WebDriver BiDi listening on (ws:\/\/127\.0\.0\.1:\d+)/);
+    if (match) ok(match[1]);
+    log = log.slice(-1024);
+  }
+  ff.stderr.on('data', read);
+  ff.stdout.on('data', read);
+  ff.on('error', fail);
+  ff.on('exit', () => fail(Error(log)));
+});
+const ws = new WebSocket(address + '/session');
+await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+const pending = new Map(), errors = [];
+let serial = 0, context;
+ws.onmessage = event => {
+  const r = JSON.parse(event.data), task = pending.get(r.id);
+  if (task) {
+    pending.delete(r.id);
+    if (r.error) task.fail(Error(r.message));
+    else task.ok(r.result);
+  } else if (r.method === 'log.entryAdded' && r.params.level === 'error') {
+    errors.push(r.params.text);
+  }
+};
+function send(method, params = {}) {
+  const id = ++serial;
+  ws.send(JSON.stringify({id, method, params}));
+  return new Promise((ok, fail) => pending.set(id, {ok, fail}));
+}
+async function evaluate(expression) {
+  const r = await send('script.evaluate', {expression, target: {context}, awaitPromise: true});
+  if (r.type === 'exception') throw Error(r.exceptionDetails.text);
+  return r.result;
+}
+const check = async expr => assert.ok((await evaluate(expr)).value, expr);
+async function until(expr) {
+  for (let i = 0; i < 100; i++) {
+    if ((await evaluate(expr)).value) return;
+    await wait(25);
+  }
+  throw Error('Timed out: ' + expr + ' ' + (await evaluate('document.body.innerText.slice(0,600)')).value);
+}
+const click = selector => evaluate('document.querySelector(' + JSON.stringify(selector) + ').click()');
+const choose = (id, value, event = 'input') =>
+  evaluate('(() => { const n = document.getElementById("' + id + '"); n.value="' + value +
+           '"; n.dispatchEvent(new Event("' + event + '")); })()');
+const navigate = file => send('browsingContext.navigate', {
+  context, url: pathToFileURL(resolve(file)).href, wait: 'complete'
+});
+async function attach(id, file) {
+  const input = await evaluate('document.getElementById("' + id + '")');
+  await send('input.setFiles', {context, element: {sharedId: input.sharedId}, files: [resolve(file)]});
+}
+const gridReady = '!!document.querySelector(".hexgrid")';
+try {
+  await send('session.new', {capabilities: {alwaysMatch: {}}});
+  context = (await send('browsingContext.getTree')).contexts[0].context;
+  await send('session.subscribe', {events: ['log.entryAdded']});
+  await send('browsingContext.setViewport', {context, viewport: {width: 1440, height: 1000}});
+  await navigate('run.html');
+  await until(gridReady);
+  await check('document.querySelectorAll(".item").length === 82');
+  await click('[data-index="1"]');
+  await check('document.querySelector("#content").innerText.includes("42")');
+  await click('#links button');
+  await until(gridReady);
+  await choose('kind', 'hit');
+  await check('document.querySelectorAll(".item").length === 6');
+  await click('[data-index="1"]');
+  await until(gridReady);
+  for (const address of ['0x1003', '0x3002']) {
+    await click('#nextChange');
+    await check('document.querySelector("#found").title.startsWith("+' + address + '")');
+  }
+  await click('#save');
+  let file;
+  for (let i = 0; i < 100 && !file; i++) {
+    await wait(30);
+    file = await fs.readFile(resolve(downloads, 'anchor-0-2.bin')).catch(() => undefined);
+    if (file && file.length !== 12305) file = undefined;
+  }
+  const expected = Buffer.alloc(12305, 0x41);
+  expected[4099] = 0x42;
+  expected[12290] = 0x43;
+  assert.deepEqual(file, expected);
+  await choose('stream', 'tail', 'change');
+  await until('document.querySelectorAll(".hexrow").length === 3');
+  await choose('stream', 'bad', 'change');
+  await check('document.getElementById("save").disabled');
+  await choose('stream', '', 'change');
+  await click('[data-tab="regs"]');
+  await check('!!document.querySelector("tr.mod")');
+  await click('[data-tab="trace"]');
+  await check('document.getElementById("content").innerText.includes("Блоки после")');
+  await click('[data-tab="json"]');
+  await check('document.getElementById("raw").innerText.includes("base_path")');
+  for (const file of ['run.html', 'run.jsonl']) {
+    await attach('compareFile', file);
+    await until('!document.getElementById("compare").hidden');
+    await check('!document.getElementById("notice").innerText');
+    await choose('kind', 'diff');
+    await check('document.querySelectorAll(".item").length === 0');
+    await click('#swap');
+    await click('#removeCompare');
+  }
+  await navigate('manual.html');
+  await until('document.getElementById("message").innerText.includes("Добавь файл")');
+  await check('document.getElementById("save").disabled');
+  await attach('files', process.argv[2]);
+  await until(gridReady);
+  await check('!document.getElementById("save").disabled');
+  await navigate('holes.html');
+  await click('[data-index="1"]');
+  await until(gridReady);
+  await click('#nextChange');
+  await check('document.querySelector("#found").innerText === "??"');
+  await click('[data-index="2"]');
+  await until(gridReady);
+  await check('document.querySelector(".bar").innerText.includes("№2")');
+  await click('#nextChange');
+  await check('document.querySelector("#message").innerText.includes("совпадают")');
+  await send('browsingContext.setViewport', {context, viewport: {width: 390, height: 844}});
+  await check('document.documentElement.scrollWidth <= 390');
+  assert.deepEqual(errors, []);
+} finally {
+  ws.close();
+  ff.kill();
+}

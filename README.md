@@ -1,6 +1,6 @@
 ![qemu-anchor-plugin](.github/anchor.svg)
 
-[![QEMU](https://github.com/z1k1z/qemu-anchor-plugin/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/z1k1z/qemu-anchor-plugin/actions/workflows/ci.yml) &nbsp; [Сборка](#сборка) · [Пример](#пример) · [Параметры](docs/usage.md#параметры) · [Дампы](docs/usage.md#дампы-и-jsonl) · [Управление](docs/usage.md#управление) · [Тесты](docs/usage.md#тесты)
+[![QEMU](https://github.com/z1k1z/qemu-anchor-plugin/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/z1k1z/qemu-anchor-plugin/actions/workflows/ci.yml) &nbsp; [Сборка](#сборка) · [Пример](#пример) · [Отчет](#кто-изменил-буфер) · [Параметры](docs/usage.md#параметры) · [Дампы](docs/usage.md#дампы-и-jsonl) · [Управление](docs/usage.md#управление) · [Тесты](docs/usage.md#тесты)
 
 TCG-плагин для QEMU. Ставишь якорь на нужную инструкцию, и когда гость
 до нее доходит, плагин снимает регистры и кусок памяти.
@@ -20,8 +20,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-Получится `build/libanchor.so`. Если установлен libzstd, можно будет сжимать
-дампы. [Собрать одной командой без CMake](docs/usage.md#сборка-вручную) тоже можно.
+Получится `build/libanchor.so`. Рядом будет `build/anchor-check`, им можно
+проверить ini до запуска QEMU. Если установлен libzstd, можно сжимать дампы. [Собрать одной командой без CMake](docs/usage.md#сборка-вручную) тоже можно.
 
 ## Пример
 
@@ -47,6 +47,35 @@ xxd "$(jq -r 'select(.event == "anchor_hit") | .dump_path' hits.jsonl)"
 ```text
 00000000: 5145 4d55 5f41 4e43 484f 525f 4445 4d4f  QEMU_ANCHOR_DEMO
 ```
+
+## Кто изменил буфер
+
+Иногда на входе и на выходе байты одинаковые, а между ними кто-то успел
+все переписать и вернуть обратно. Для этого есть `watch`. Достаточно
+указать адрес и длину, например `watch=rcx,watchlen=rdx`. В логе будет
+адрес инструкции, смещение в буфере, что было и что записали.
+
+Вот пример на [changes.s](tests/fixtures/changes.s). Программа шесть раз
+заходит в одну точку. Между первым и вторым заходом меняет два байта.
+
+```bash
+as --64 -o build/changes.o tests/fixtures/changes.s
+ld -m elf_x86_64 --build-id=none -o build/changes build/changes.o
+
+./build/anchor-check examples/changes.ini
+qemu-x86_64 -plugin './build/libanchor.so,config=examples/changes.ini' ./build/changes
+```
+
+Открой `build/changes.html` в браузере, выбери `buffer · 2` и нажми
+«К отличию». Первый байт на `+0x1003` поменялся с `41` на `42`.
+Еще одно нажатие перенесет на `+0x3002`. Если выбрать запись слева,
+увидишь инструкцию, которая туда писала.
+
+![Второе срабатывание и байт по смещению 0x1003](docs/report.png)
+
+В [конфиге](examples/changes.ini) стоит `diff=pages`. Кнопка «Скачать .bin»
+собирает полный снимок из дельт. Для сравнения двух запусков можно открыть
+второй HTML или JSONL прямо в отчете. [Как это работает](docs/usage.md#отчет-в-браузере).
 
 ## Как снять DLL в Windows
 
@@ -81,8 +110,16 @@ dumpva=module_base
 | Первые три захода с `eax == 1` | `cond=eax==1,count=3` |
 | 1-й, 11-й, 21-й и т.д. | `once=0,every=10` |
 | Только один поток | `tid=501` |
+| Только когда изменилось значение | `once=0,onchange=u32(rcx)` |
+| Посмотреть, откуда пришли и куда ушли | `history=256,history_after=32,callstack=16` |
+| Снять сразу два буфера | `dump.src=rcx:rdx,dump.dst=r8:rdx` |
 | Вывести `rcx`, `rdx` и первые 64 байта стека | `regs=rcx:rdx,stack=64` |
 | После первого дампа писать только изменившиеся страницы | `once=0,diff=pages` |
+| Полный снимок на 1-м, 11-м, 21-м заходах | `once=0,diff=pages,full_every=10` |
+
+Если на выходе из функции аргументы уже затерты, можно
+[сохранить их на входе](docs/usage.md#аргументы-на-входе-дамп-на-выходе)
+и обратиться к ним через `$buffer` и `$size`.
 
 Якорей может быть до 32. В командной строке они разделяются `anchor=new`,
 в ini у каждого своя секция. Если надо включать и выключать их на ходу,

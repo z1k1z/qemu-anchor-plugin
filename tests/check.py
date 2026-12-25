@@ -2,14 +2,18 @@
 """Build a test guest in a temporary directory and verify actual QEMU plugin events."""
 
 import argparse
+import base64
 from collections import Counter
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import select
 import shlex
 import shutil
+import signal
 import socket
 import statistics
 import subprocess as sp
@@ -29,7 +33,7 @@ def run(*cmd, expected=0, timeout=15):
     return p.stdout
 
 
-def build(src, zstd):
+def build(src, zstd, coverage):
     if src.suffix == ".so":
         shutil.copyfile(src, "libanchor.so")
         return
@@ -40,8 +44,38 @@ def build(src, zstd):
         packages.append("libzstd")
     flags = shlex.split(run("pkg-config", "--cflags", "--libs", *packages))
     defines = ["-DANCHOR_WITH_ZSTD"] if zstd else []
-    run(os.getenv("CC", "cc"), "-std=gnu11", "-O2", "-fPIC", "-shared", "-Wall", "-Wextra",
-        *defines, src, "-o", "libanchor.so", *flags, "-lm")
+    common = ["-std=gnu11", "-Wall", "-Wextra", "-pthread", *defines]
+    if coverage:
+        common.extend(["-O0", "--coverage", "-fprofile-update=atomic"])
+        run("gcc", *common, "-fPIC", "-shared", "-include", FIXTURES.parent / "coverage.h",
+            src, "-o", "libanchor.so", *flags, "-lm")
+        run("gcc", *common, "-DANCHOR_CHECK", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+            src, "-o", "anchor-check", *flags, "-lm")
+    else:
+        run(os.getenv("CC", "cc"), *common, "-O2", "-fPIC", "-shared", src, "-o", "libanchor.so", *flags, "-lm")
+
+
+def print_coverage(src):
+    # The plugin and the offline checker share the parser. Count its lines once.
+    lines, functions = Counter(), Counter()
+    for graph in Path.cwd().glob("*.gcno"):
+        run("gcov", "--json-format", graph)
+        with gzip.open(graph.with_suffix(".gcov.json.gz")) as archive:
+            for file in json.load(archive)["files"]:
+                if Path(file["file"]).resolve() != src:
+                    continue
+                for item in file["functions"]:
+                    functions[item["name"]] += item["execution_count"]
+                for item in file["lines"]:
+                    lines[item["line_number"]] += item["count"]
+    if not functions or not lines:
+        raise RuntimeError("Missing gcov data for anchor.c")
+    for title, counts in [("functions", functions), ("executable lines", lines)]:
+        hit = sum(count > 0 for count in counts.values())
+        print(f"gcov  {hit}/{len(counts)} {title} ({100 * hit / len(counts):.2f}%)")
+    missed = sorted(name for name, count in functions.items() if not count)
+    if missed:
+        print("Not called: " + ", ".join(missed))
 
 
 def symbol(name, label):
@@ -49,8 +83,12 @@ def symbol(name, label):
                 if s.endswith(" " + label))
 
 
-def assemble(name, bits, rom=False):
+def assemble(name, bits, rom=False, define=None):
     defs = ["--defsym", "LONG_MODE=1"] if bits == 64 and rom else []
+    if define:
+        defs += ["--defsym", define + "=1"]
+    if bits == 64 and name in ("frames", "watch"):
+        defs += ["--defsym", "WIDE=1"]
     run("as", f"--{bits}", *defs, "-o", f"{name}.o", FIXTURES / f"{name}.s")
     fmt = "elf_x86_64" if bits == 64 else "elf_i386"
     extra = ["-Ttext", "0xf0000"] if rom else []
@@ -199,6 +237,71 @@ def user_tests():
     print("OK  conditions, short-circuit evaluation, timing, masks, 32 anchors and -d plugin")
 
 
+def expression_tests():
+    expr = (f"{MARK},cond=al!=2&&ah>=2&&ecx<=11&&-1>0,regs=rax:ah,"
+            "value.word=u16(rdi),value.qword=u64(rdi),value.xor=0x5^0x3,"
+            "value.or=1|4,value.not=~0,value.neg=-1,value.wrap=0xffffffffffffffff+1,"
+            "value.mix=6&1+2,value.invalid=u64(0xffffffffffffffff),"
+            f"anchor=new,{MARK},cond=u8(0)||al==1,anchor=new,{MARK},cond=0||u8(0),"
+            f"anchor=new,{MARK},cond=u8(0)||0")
+    h, stats = user(expr)
+    assert h[0]["values"] == {
+        "word": hex(int.from_bytes(PAYLOAD[:2], "little")),
+        "qword": hex(int.from_bytes(PAYLOAD[:8], "little")),
+        "xor": "0x6", "or": "0x5", "not": "0xffffffffffffffff", "neg": "0xffffffffffffffff",
+        "wrap": "0x0", "mix": "0x2", "invalid": None,
+    }
+    assert [x["hits"] for x in stats] == [1, 1, 0, 0]
+    assert [x["cond_eval_errors"] for x in stats] == [0, 0, 11, 11]
+    h, _ = execute("i386", f"{MARK},regs=r8", "loop32")
+    assert h[0]["regs"]["r8"] is None
+    h, _ = user(f"{MARK},dumpva=rdi,dumplen=16,mode=raw,compress=none,after=0ms",
+                directory='odd\\path"with\ttab\rand\nnewline\x01')
+    assert payload(h[0]) == PAYLOAD
+    for bad in ["value.a=0x10000000000000000", "value.a=rcx==1", "cond=" + "~" * 65 + "0",
+                "cond=u8(0", "cond=rax)", "cond=~", "value.a=(1)(2)", "cond=([rax)]"]:
+        rejected(f"{MARK},{bad}")
+    assemble("headers", 64)
+    h, stats = user(f"{MARK},once=0,mode=pe,dumpva=rdi,dumplen=128", "headers")
+    assert len(h) == 8 and stats[0]["read_errors"] == 7
+    assert all(r["dump_error"] == "invalid_pe_header" for r in h[:-1])
+    assert len(payload(h[-1])) == 4096 and h[-1]["pe"]["magic"] == "0x20b"
+    print("OK  expression precedence, wraparound, missing registers, JSON escaping and malformed PE images")
+
+
+def boundary_tests(checker):
+    for cpu, guest in (("x86_64", "loop"), ("i386", "loop32")):
+        arg = (f"./libanchor.so,out={LOG},{MARK},once=0,anchor=new,{MARK},cross_tb=0,"
+               "once=0,anchor=new,sig=906687dd,anchor=new,sig=??6687db,once=0")
+        run("qemu-" + cpu, "-one-insn-per-tb", "-plugin", arg, "./" + guest)
+        stats = read_log()[-1]["anchors"]
+        assert [s["hits"] for s in stats] == [11, 0, 0, 11]
+        assert stats[0]["boundary_checks"] == stats[2]["boundary_mismatch"] == 11
+        assert stats[2]["reason"] == "signature_mismatch"
+    addr = assemble("retranslate", 64)
+    h, _ = user(f"{MARK},once=0,regs=0", "retranslate")
+    assert [r["rip"] for r in h] == [addr, addr]
+    assert h[0]["disas"] == h[1]["disas"]
+    addr = assemble("edge", 64)
+    h, stats = user("sig=ffe0,anchor=new,sig=ffe0??", "edge")
+    assert len(h) == 1 and h[0]["rip"] == addr
+    assert stats[1]["boundary_unreadable"] == 1 and stats[1]["hits"] == 0
+    h, _ = user("sig=ffc975f8b83c000000,once=0")
+    assert len(h) == 11  # includes the bytes after the conditional jump
+    if checker:
+        p = Path("dry.ini")
+        p.write_text("[global]\nout=untouched\ndumpdir=not-created\ncontrol=absent.sock\n"
+                     "[anchor.sample]\nsig=9066??db\n")
+        Path("untouched").write_text("contents")
+        assert "anchors=1" in run(checker, p)
+        assert not Path("not-created").exists() and not Path("absent.sock").exists()
+        assert Path("untouched").read_text() == "contents"
+        run(checker, p, "out=dry.ini", expected=1)
+        run(checker, "va=0x40", "cond=bad_reg", expected=1)
+        run(checker, "sig=90", "cross_tb=2", expected=1)
+    print("OK  TB boundaries, masks, unmapped suffix and optional offline checks")
+
+
 def hole_tests():
     assemble("holes", 64)
     ranges = [("rdi", 12288), ("rsi", 8192), ("rdi", 8192), ("rdx", 4096),
@@ -211,12 +314,147 @@ def hole_tests():
         assert h[i]["zero_holes"] == [{"off": off, "len": 4096}]
         assert h[i]["zero_holes_bytes"] == h[i]["captured_len"] - h[i]["read_len"] == 4096
         assert stats[i]["partial_reads"] == 1
+    for i, expected in ((0, [1]), (1, [0]), (2, [1]), (4, [1]), (5, [0])):
+        assert missing_pages(h[i]) == expected
     assert h[5]["dump_error"] == "read_memory_failed" and stats[5]["read_errors"] == 1
     assert not h[5]["stored"] and h[5]["read_len"] == 0
     h, _ = user(f"{MARK},dumpva=rsi,dumplen=8192,holes=legacy,"
                 f"anchor=new,{MARK},dumpva=rdi,dumplen=8192,holes=trim", "holes")
     assert h[0]["dump_error"] == "read_memory_failed" and payload(h[1]) == a
     print("OK  leading, middle, trailing and unaligned holes, total failure, legacy policy")
+
+
+def missing_pages(row):
+    m = row["page_map"]
+    bits = base64.b64decode(m["unreadable"], validate=True)
+    assert m["page_size"] == 4096 and m["first_offset"] == int(row["dump_va"], 16) % 4096
+    assert m["count"] == (row["req_len"] + m["first_offset"] + 4095) // 4096
+    assert len(bits) == (m["count"] + 7) // 8
+    return [i for i in range(m["count"]) if bits[i // 8] & (1 << (i % 8))]
+
+
+def trace_tests():
+    for bits, target in [(32, "i386"), (64, "x86_64")]:
+        marker = assemble("frames", bits)
+        opts = ",".join(f"va={symbol('frames', label)},callstack=8,history=2"
+                        for label in ("test_marker", "cycle", "bad", "unreadable"))
+        h, _ = execute(target, opts, "frames")
+        assert [x["pc"] for x in h[0]["callstack"]] == [
+            marker, symbol("frames", "outer_return"), symbol("frames", "main_return")]
+        assert [x["pc"] for x in h[0]["history"]] == [symbol("frames", "_start"), symbol("frames", "outer")]
+        assert [x["callstack_stop"] for x in h] == ["end", "invalid_frame", "invalid_frame", "unreadable"]
+        assert [len(x["callstack"]) for x in h] == [3, 2, 1, 1]
+
+    opts = f"./libanchor.so,out={LOG},{MARK},once=0,history=3,history_after=2,regs=0"
+    run("qemu-x86_64", "-plugin", opts, "./loop")
+    events = read_log()
+    h = [r for r in events if r["event"] == "anchor_hit"]
+    tails = [r for r in events if r["event"] == "history_after"]
+    assert len(h) == len(tails) == 11
+    assert [len(r["history"]) for r in h] == [0, 1, 2] + [3] * 8
+    for i, t in enumerate(tails):
+        assert t["hit"] == i + 1 and t["complete"] == (i < 10)
+        assert [x["pc"] for x in t["history_after"]][:len(h[i + 1:i + 3])] == [
+            x["tb_vaddr"] for x in h[i + 1:i + 3]]
+    assert len(tails[-1]["history_after"]) == 1
+    assert tails[-1]["reason"] in ("plugin_exit", "vcpu_exit")
+    for bad in ["history=4097", "history_after=4097", "callstack=257", "history=-1"]:
+        rejected(MARK + "," + bad)
+    print("OK  per-vCPU TB history, overlapping and partial tails, 32/64-bit frames and corrupt chains")
+
+
+def watch_tests():
+    for bits, target in [(32, "i386"), (64, "x86_64")]:
+        assemble("watch", bits)
+        opts = (f"./libanchor.so,out={LOG},{MARK},watch=edi+3,watchlen=4,watchmode=rw,"
+                f"anchor=new,{MARK},watch=edi+3,watchlen=4,watchmode=read,"
+                f"anchor=new,{MARK},watch=edi+3,watchlen=1,watch_count=2")
+        run("qemu-" + target, "-plugin", opts, "./watch")
+        events = read_log()
+        groups = [[x for x in events if x["event"] == "memory_access" and x["anchor"] == i]
+                  for i in range(3)]
+        assert [len(g) for g in groups] == [6, 2, 2]
+        assert [x["value_hex"] for x in groups[0]] == ["42", "03", "0304", "3344", "5566", "33445566"]
+        assert [x["offset"] for x in groups[0]] == [0, 0, 0, 0, 2, 0]
+        assert all(x["access"] == "read" for x in groups[1])
+        assert [(x["previous_hex"], x["value_hex"]) for x in groups[2]] == [("03", "42"), ("42", "03")]
+        assert [x["rip"] for x in groups[2]] == [symbol("watch", "store1"), symbol("watch", "store2")]
+        assert events[-1]["anchors"][2]["watching"] == 0
+        # The arming instruction itself writes to the range.
+        arg = (f"./libanchor.so,out={LOG},va={symbol('watch', 'store1')},"
+               "watch=edi+3,watchlen=1,watch_count=2")
+        run("qemu-" + target, "-plugin", arg, "./watch")
+        hit, first, second = read_log()[1:-1]
+        assert first["rip"] == hit["rip"] and first["previous_hex"] == second["value_hex"] == "03"
+        assert first["value_hex"] == second["previous_hex"] == "42"
+    assemble("observe", 64)
+    for shadow in ("", ",watch_shadow=0", ",watch_shadow=128KiB"):
+        opts = f"./libanchor.so,out={LOG},{MARK},watch=rdi,watchlen=rcx,once=0{shadow}"
+        run("qemu-x86_64", "-plugin", opts, "./observe")
+        events = read_log()
+        a, b = [h for h in events if h["event"] == "anchor_hit"]
+        access = [e for e in events if e["event"] == "memory_access"]
+        assert a["watch_len"] == 131072 and a["watch_shadow"] == ("128KiB" in shadow)
+        assert b["watch_error"] == "invalid_range" and not events[-1]["anchors"][0]["watching"]
+        assert [x["value_hex"] for x in access] == [
+            b"0123456789abcdef".hex(), "1312", "8877665544332211", "11", "22"]
+        if a["watch_shadow"]:
+            assert [x.get("previous_hex") for x in access] == ["41" * 16, "4141", "41" * 8, None, "11"]
+        else:
+            assert all("previous_hex" not in row for row in access)
+    run("qemu-x86_64", "-plugin", f"./libanchor.so,out={LOG},{MARK},watch=rdi+4096,watchlen=4096", "./observe")
+    access = [e for e in read_log() if e["event"] == "memory_access"]
+    assert [row.get("previous_hex") for row in access] == [None, "11"]
+    h, stats = user(f"{MARK},watch=0xffffffffffffffff,watchlen=2")
+    assert h[0]["watch_error"] == "invalid_range" and stats[0]["watch_errors"] == 1
+    for bad in ("watch=rax", "watchlen=1", "watch=rax,watchlen=0", "watchmode=write",
+                "watch_scope=process", "watch_scope=thread", "watch_count=0", "watch_shadow=4",
+                "watch=rdi,watchlen=4,watch_shadow=513MiB",
+                "watch=rdi,watchlen=1,watchmode=bad", "watch=$missing,watchlen=2"):
+        rejected(f"{MARK},{bad}")
+    print("OK  read/write filters, clipped ranges, reverted bytes, origins and watch limits")
+
+
+def multiple_dumps():
+    assemble("validity", 64)
+    h, _ = user(f"{MARK},once=0,dumpva=rdi,dumplen=8192,diff=pages,page_map=1", "validity")
+    assert [missing_pages(r) for r in h] == [[], [1], [1]]
+    assert h[1]["page_map_changed"] and h[1]["dedup_skipped"] and h[1]["modified_bytes"] == 0
+    assert h[2]["base_hit"] == 1 and h[2]["previous_hit"] == 2 and "page_map_changed" not in h[2]
+    assert reconstruct(h) == [bytes(8192)] * 3
+
+    args = (f"{MARK},once=0,sha256=1,dumpva=rdi,dumplen=12305,dump.all=rdi:12305,"
+            "dump.tail=rdi+12288:17,dump.bad=u8(0):16,diff=pages,full_every=3")
+    for mode in ("", ",queue_bytes=1KiB", ",async_write=0", ",dedup=0"):
+        h, stats = user(args + mode, "changes")
+        assert len(h) == 6 and all(set(e["dumps"]) == {"all", "tail", "bad"} for e in h)
+        assert all(e["dumps"]["bad"]["dump_error"] == "failed_eval_dumpva" for e in h)
+        assert stats[0]["read_errors"] == 6
+        primary = reconstruct(h)
+        for name in ("all", "tail"):
+            rows = [e["dumps"][name] for e in h]
+            assert [i for i, e in enumerate(rows) if e.get("checkpoint")] == [0, 3]
+            assert rows[3]["stored"] and rows[3]["snapshot_kind"] == "full"
+            assert rows[0]["dump_path"] != h[0]["dump_path"]
+            expected = primary if name == "all" else [p[-17:] for p in primary]
+            assert reconstruct(rows) == expected
+            assert reconstruct(rows[3:]) == expected[3:]  # no dependency on the old segment
+        if "queue_bytes" in mode:
+            assert read_log()[-1]["queue_peak_bytes"] == 0
+    h, _ = user(f"{MARK},dump.one=rdi:16,dump.two=rdi+4:4,full_every=1,diff=pages,count=2")
+    assert all("dump_path" not in e and e["dumps"]["one"]["checkpoint"] for e in h)
+    for e in h:
+        assert payload(e["dumps"]["one"]) == PAYLOAD
+        assert payload(e["dumps"]["two"]) == PAYLOAD[4:8]
+    for opt in ("dump.a=rdi", "dump.a=:4", "dump.a=rdi:1:2", "dump.a=rdi:2,dump.a=rip:4",
+                "dump.a=rdi:2,full_every=2", "dump.2bad=rax:1", "dump.a=rdi:module_size,peb_walk=0"):
+        rejected(f"{MARK},{opt}")
+    streams = ",".join(f"dump.n{i}=rdi:1" for i in range(16))
+    h, stats = user(f"{MARK},count=2,dumpva=rdi,dumplen=1,{streams}")
+    assert stats[0]["stored"] == stats[0]["duplicates"] == 17
+    assert len({d["dump_path"] for d in [h[0], *h[0]["dumps"].values()]}) == 17
+    rejected(f"{MARK},{streams},dump.extra=rdi:1")
+    print("OK  independent named dumps, failed sibling, checkpoints, data vs page availability")
 
 
 def config_tests():
@@ -374,6 +612,212 @@ def snapshot_tests(zstd):
         assert h[0]["dump_error"] == error and not h[0]["stored"]
         assert stats[0]["read_errors"] == 1
     print(f"OK  full/delta round trips, ranges, byte budgets, errors, Zstd={zstd}")
+    return zstd
+
+
+def report_records(path):
+    tag = '<script type="application/json" data-anchor>'
+    page = Path(path).read_text()
+    assert page.startswith("<!doctype html>") and Path(path).stat().st_mode & 0o077 == 0
+    return [json.loads(line[len(tag):-9]) for line in page.splitlines() if line.startswith(tag)]
+
+
+def report_engine(path, suite):
+    if not shutil.which("node"):
+        print("SKIP  Node.js unavailable, checked report data only")
+        return
+    page = Path(path).read_text()
+    engine = page.split('<script id="engine">', 1)[1].split('</script>', 1)[0]
+    viewer = page.split('<script id="viewer">', 1)[1].split('</script>', 1)[0]
+    Path("viewer.js").write_text(viewer)
+    run("node", "--check", "viewer.js")
+    Path("check-report.mjs").write_text(engine + "\n" + (FIXTURES.parent / "report.mjs").read_text())
+    run("node", "check-report.mjs", suite)
+
+
+def write_failure_tests():
+    # Bound only the test QEMU process. This creates a real short write
+    # without filling the filesystem or changing system-wide settings.
+    def limit_file_size():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (128 << 10, 128 << 10))
+
+    for size, extra in [(262144, ""), (98304, ",report=limited.html")]:
+        arg = (f"./libanchor.so,out={LOG},{MARK},dumpdir=limited,dumpva=rdi,dumplen={size},"
+               f"regs=0,write_retries=1,retry_ms=0{extra}")
+        p = sp.run(["qemu-x86_64", "-plugin", arg, "./large"], text=True, capture_output=True,
+                   preexec_fn=limit_file_size, timeout=10)
+        assert p.returncode == 0, p.stderr
+        _, h, summary = read_log()
+        if not extra:
+            assert h["dump_error"] == "write_file_failed" and h["write_attempts"] == 2
+            assert summary["anchors"][0]["write_errors"] == 1
+            assert not list(Path("limited").iterdir())
+        else:
+            assert "Cannot write report" in p.stderr and not h["report_embedded"]
+            assert len(payload(h)) == size  # output and JSONL survive a report I/O error
+
+    Path("regular").write_bytes(b"untouched")
+    for option in ("out=", "dumpdir=", "out=.", "out=regular/log", "dumpdir=regular/dumps",
+                   "report=regular/report", "report=" + "a" * 300):
+        rejected(f"{MARK},control=failing.sock,{option}")
+        assert not Path("failing.sock").exists()
+    assert Path("regular").read_bytes() == b"untouched"
+    assert not list(Path().glob(".anchor-report-*"))
+    if Path("/dev/full").exists():
+        arg = f"./libanchor.so,out=/dev/full,report=survived.html,{MARK},regs=0"
+        p = sp.run(["qemu-x86_64", "-plugin", arg, "./loop"], text=True, capture_output=True, timeout=10)
+        assert p.returncode == 0 and p.stderr.count("Cannot write log") == 1
+        assert report_records("survived.html")[-1]["event"] == "plugin_exit"
+    print("OK  short writes, retry cleanup, independent report/log failures and failed startup cleanup")
+
+
+def report_tests(zstd, checker, browser):
+    dst = "dir</script><script>unexpected()"
+    args = (f"./libanchor.so,{MARK},name=buffer,once=0,report=run.html,out=run.jsonl,"
+            f"dumpdir={dst},dumpva=rdi,dumplen=12305,dump.tail=rdi+12288:17,dump.bad=u8(0):4,"
+            "diff=pages,page_map=1,watch=rdi,watchlen=12305,history=8,history_after=6")
+    if zstd:
+        args += ",compress=zstd"
+    run("qemu-x86_64", "-plugin", args, "./changes")
+    page = Path("run.html").read_text()
+    assert "</script><script>unexpected()" not in page and r"\u003c/script>" in page
+    assert "http://" not in page.replace("http://www.w3.org/2000/svg", "") and "https://" not in page
+    records = report_records("run.html")
+    rows = [r for r in records if r["event"] != "snapshot_data"]
+    assert rows == [json.loads(line) for line in Path("run.jsonl").read_text().splitlines()]
+    chunks = {}
+    for r in records:
+        if r["event"] != "snapshot_data":
+            continue
+        data = chunks.setdefault(r["file"], bytearray())
+        assert len(data) == r["offset"]
+        data += base64.b64decode(r["data"], validate=True)
+    for h in (r for r in rows if r["event"] == "anchor_hit"):
+        for d in (h, h["dumps"]["tail"]):
+            if d.get("stored"):
+                assert d["report_embedded"] and chunks[Path(d["dump_path"]).name] == payload(d)
+    shutil.rmtree("dir<")  # the report has to work with the entire dump directory gone
+    user(f"{MARK},once=0,dumpva=rdi,dumplen=12305,diff=pages,dedup=0,report=empty-delta.html", "changes")
+    user(f"{MARK},once=0,dumpva=rdi,dumplen=8192,diff=pages,report=holes.html", "validity")
+    assemble("large", 64)
+    user(f"{MARK},dumpva=rdi,dumplen=524289,report=chunks.html", "large")
+    h, _ = user(f"{MARK},dumpva=rdi,dumplen=16,report=manual.html,report_bytes=0")
+    external = h[0]["dump_path"]
+    assert h[0]["report_embedded"] is False
+    assert not any(r["event"] == "snapshot_data" for r in report_records("manual.html"))
+    assert user(f"{MARK},dumpva=rdi,dumplen=16,report=nested/ok.html,report_bytes=16")[0][0]["report_embedded"]
+    run("qemu-x86_64", "-plugin",
+        f"./libanchor.so,{MARK},report=early.html,dumpva=rdi,dumplen=16,exit=1", "./loop")
+    assert [r["event"] for r in report_records("early.html")] == ["plugin_start", "snapshot_data", "anchor_hit"]
+    run("qemu-x86_64", "-plugin",
+        f"./libanchor.so,{MARK},report=partial.html,history_after=8,exit=1", "./loop")
+    tail = report_records("partial.html")[-1]
+    assert tail["event"] == "history_after" and not tail["complete"] and tail["reason"] == "exit_on_hit"
+    original = Path("source.ini")
+    original.write_text("[anchor.one]\nva=0x40\n")
+    os.link(original, "alias.ini")
+    Path("report.link").symlink_to(original)
+    for bad in ("report=", "report=report.link", "out=./same,report=same",
+                "report=dumps", "report_bytes=-1", "report=a,control=./a", "report=a,sock=a"):
+        rejected(f"{MARK},{bad}")
+    rejected("config=source.ini,report=alias.ini")
+    assert original.read_text() == "[anchor.one]\nva=0x40\n"
+    if checker:
+        run(checker, original, "report=never/written.html")
+        assert not Path("never").exists()
+        run(checker, original, "report=alias.ini", expected=1)
+    report_engine("run.html", "user")
+    if browser:
+        run("node", FIXTURES.parent / "browser.mjs", external, timeout=50)
+        print("OK  Firefox file://, tabs, filters, diff, HTML/JSONL import, attachment and binary download")
+    print("OK  offline HTML, restore, comparison, missing/corrupt data, early exit and path collision checks")
+
+
+def link_tests():
+    enter = assemble("flow", 64)
+    leave = symbol("flow", "finish")
+    first = (f"name=enter,va={enter},once=0,save.buf=rdi,save.len=rcx,save.before=u8(rdi),"
+             "enable=leave,dumpva=rdi,dumplen=2")
+    second = (f"name=leave,va={leave},enabled=0,once=0,cond=$len>0,dumpva=$buf,dumplen=$len,"
+              "value.n=$len,value.old=$before,value.new=u8($buf),dump.header=$buf:1")
+    opts = f"peb_walk=0,{first},anchor=new,{second}"
+    user(opts + ",report=links.html", "flow")
+    for ctl in ("", ",control=link.sock", ",async_write=0"):
+        h, stats = user(opts + ctl, "flow")
+        assert [x["hits"] for x in stats] == [2, 2] and stats[1]["pending"] == 0
+        assert [x["link_depth"] for x in h[:2]] == [1, 2]
+        assert [x["linked_hit"] for x in h[2:]] == [2, 1]
+        assert [payload(x) for x in h] == [b"AB", b"BB", b"BB", b"B"]
+        assert h[3]["values"] == {"n": "0x1", "old": "0x41", "new": "0x42"}
+        assert reconstruct([x["dumps"]["header"] for x in h[2:]]) == [b"B", b"B"]
+    # Filtered inner returns must not hide an outer call or consume a later stray return.
+    for replacement, expected in [("cond=$len==1", 1), ("every=2", 2), ("onchange=1", 2)]:
+        h, stats = user(opts.replace("cond=$len>0", replacement), "flow")
+        assert stats[1]["hits"] == 1 and stats[1]["pending"] == 0
+        assert h[-1]["linked_hit"] == expected and h[-1]["values"]["n"] == hex(expected)
+    h, stats = user(opts.replace("cond=$len>0", "cond=u8(0)==0"), "flow")
+    assert [s["hits"] for s in stats] == [2, 0]
+    assert stats[1]["cond_eval_errors"] == 2 and stats[1]["pending"] == 0
+    h, stats = user(opts.replace("cond=$len>0", "count=1"), "flow")
+    assert h[-1]["linked_hit"] == 2 and stats[1]["pending"] == 0 and not stats[1]["active"]
+    # Chain three anchors. A name with '-' uses braces to disambiguate subtraction.
+    last = symbol("flow", "finish_return")
+    h, stats = user(f"{first},anchor=new,name=leave,va={leave},enabled=0,once=0,enable=last,"
+                    "save.arg-ptr=$buf,save.n=$len,anchor=new,"
+                    f"name=last,va={last},enabled=0,once=0,"
+                    "dumpva=${arg-ptr},dumplen=$n,value.first=u8(${arg-ptr})", "flow")
+    assert [s["hits"] for s in stats] == [2, 2, 2]
+    assert [payload(row) for row in h[4:]] == [b"BB", b"B"]
+    assert [row["linked_hit"] for row in h[4:]] == [1, 2]
+    assert all(row["values"]["first"] == "0x42" for row in h[4:])
+    saves = ",".join(f"save.n{i}={i}" for i in range(64))
+    h, _ = user(f"va={enter},enable=out,{saves},anchor=new,name=out,va={leave},"
+                "enabled=0,value.last=$n63,value.minus=$n63-1", "flow")
+    assert h[-1]["values"] == {"last": "0x3f", "minus": "0x3e"}
+    rejected(f"va=1,{saves},save.extra=64,enable=end,anchor=new,name=end,va=2")
+    rejected("va=1,save.x=0,enable=end,anchor=new,name=end,va=2,value.x=${x")
+    h, stats = user(opts.replace("save.before=u8(rdi)", "save.before=u8(0)"), "flow")
+    assert stats[0]["save_errors"] == 2 and h[3]["values"]["old"] is None
+    h, stats = user(f"{MARK},once=0,onchange=u8(rdi+4099)", "changes")
+    assert [r["onchange"] for r in h] == ["0x41", "0x42", "0x41"]
+    assert stats[0]["unchanged"] == 3 and h[2]["previous_value"] == "0x42"
+    h, stats = user(f"{MARK},once=0,onchange=u8(0)")
+    assert not h and stats[0]["change_errors"] == 11
+    h, stats = user(f"{MARK},once=0,onchange=rcx,every=2")
+    assert [int(r["onchange"], 16) for r in h] == [11, 9, 7, 5, 3, 1]
+    run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-no-pie", "-pthread",
+        FIXTURES / "links.c", "-o", "links")
+    first = f"va={symbol('links', 'enter')},once=0,save.p=rdi,save.tag=rsi,enable=end"
+    second = (f"name=end,va={symbol('links', 'leave')},once=0,enabled=0,"
+              "dumpva=$p,dumplen=1,value.tag=$tag")
+    h, stats = user(first + ",anchor=new," + second, "links")
+    assert [s["hits"] for s in stats] == [8, 8] and stats[1]["pending"] == 0
+    assert len({r["vcpu"] for r in h}) == 4
+    for hit in h[8:]:
+        caller = h[hit["linked_hit"] - 1]
+        assert caller["vcpu"] == hit["vcpu"]
+        assert caller["saved"]["tag"] == hit["values"]["tag"]
+        assert payload(hit)[0] == int(caller["saved"]["tag"], 16) + 64
+    for bad in ["va=1,enable=missing", "va=1,save.x=0", "name=a,va=1,enable=a",
+                "va=1,cond=$bad", "va=1,enable=b,anchor=new,name=b,va=2,cond=$bad",
+                "va=1,enable=b,anchor=new,name=b,va=2,enable=a,anchor=new,name=a,va=3,enable=b",
+                "va=1,save.x=1,save.x=2", "va=1,onchange=bogus", "va=1,onchange=pid,peb_walk=0"]:
+        rejected(bad)
+    arg = f"./libanchor.so,out={LOG},{first},watch=rdi,watchlen=1,watch_scope=thread,watch_count=1,anchor=new,{second}"
+    run("qemu-x86_64", "-plugin", arg, "./links")
+    events = read_log()
+    accesses = [x for x in events if x["event"] == "memory_access"]
+    assert len(accesses) == 4 and len({x["vcpu"] for x in accesses}) == 4
+    assert {int(x["value_hex"], 16) for x in accesses} == {96, 97, 98, 99}
+    addr = assemble("limit", 64)
+    h, stats = user(f"va={addr},once=0,regs=0,save.n=ecx,enable=out,peb_walk=0,anchor=new,"
+                    f"name=out,va={symbol('limit', 'finish')},once=0,enabled=0,regs=0,value.n=$n", "limit")
+    assert [s["hits"] for s in stats] == [16386, 1]
+    assert stats[0]["link_overflow"] == 1 and not stats[1]["pending"]
+    assert h[16383]["link_depth"] == 16384 and h[16384]["link_error"] == "too_many_frames"
+    assert h[-2]["link_depth"] == 1 and h[-1]["values"]["n"] == "0x4d"
+    print("OK  per-thread LIFO links, saved expressions, changes, cached targets and invalid graphs")
 
 
 def thread_tests():
@@ -392,7 +836,58 @@ def thread_tests():
         assert len(h) == 100 and stats[0]["stored"] == 1 and stats[0]["duplicates"] == 99
         assert len({r["sha256"] for r in h}) == 1
         assert len({r["dedup_of"] for r in h if not r["stored"]}) == 1
+    arg = f"./libanchor.so,out={LOG},{base},once=0,every=10,every_per_vcpu=1,history=4,history_after=3"
+    run("qemu-x86_64", "-plugin", arg, "./threads")
+    events = read_log()
+    hits = {r["hit"]: r for r in events if r["event"] == "anchor_hit"}
+    tails = [r for r in events if r["event"] == "history_after"]
+    assert len(tails) == len(hits) == 44
+    assert all(t["vcpu"] == hits[t["hit"]]["vcpu"] and len(t["history_after"]) <= 3 for t in tails)
     print("OK  four threads, shared and per-vCPU sampling, atomic count, concurrent dedup")
+
+
+def example_tests():
+    for name in ("changes", "flow"):
+        shutil.copyfile(FIXTURES.parents[1] / "examples" / f"{name}.ini", "demo.ini")
+        run("qemu-x86_64", "-plugin", "./libanchor.so,config=demo.ini", "./" + name)
+        rows = [json.loads(line) for line in Path(f"build/{name}.jsonl").read_text().splitlines()]
+        records = report_records(f"build/{name}.html")
+        assert [x for x in records if x["event"] != "snapshot_data"] == rows
+        h = sorted((x for x in rows if x["event"] == "anchor_hit"), key=lambda x: (x["anchor"], x["hit"]))
+        if name == "changes":
+            assert len(h) == 6 and sum(x["event"] == "memory_access" for x in rows) == 76
+            assert h[1]["modified_ranges"] == [{"off": 0x1003, "len": 1}, {"off": 0x3002, "len": 1}]
+            assert [x["hit"] for x in h if x.get("checkpoint")] == [1, 4]
+            assert reconstruct(h)[1][4099] == 0x42
+        else:
+            assert len(h) == 4 and [x["linked_hit"] for x in h[2:]] == [2, 1]
+            assert h[2]["regs"]["rdi"] == h[2]["regs"]["rcx"] == "0x0"
+            assert payload(h[2]) == b"BB" and payload(h[3]) == b"B"
+    print("OK  examples/changes.ini and examples/flow.ini")
+
+
+def lifetime_tests():
+    run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-no-pie", "-pthread",
+        FIXTURES / "lifetime.c", "-o", "lifetime")
+    enter, leave, before_fork = (symbol("lifetime", label) for label in ("enter", "leave", "before_fork"))
+    args = (f"./libanchor.so,out={LOG},peb_walk=0,report=lifetime.html,control=lifetime.sock,"
+            f"va={enter},once=0,save.ptr=rdi,enable=out,watch=rdi,watchlen=1,watch_scope=thread,"
+            f"onchange=1,anchor=new,name=out,va={leave},enabled=0,once=0,dumpva=$ptr,dumplen=1,"
+            f"anchor=new,va={before_fork},history=4,history_after=4096")
+    run("qemu-x86_64", "-plugin", args, "./lifetime")
+    events = read_log()
+    accesses = [e for e in events if e["event"] == "memory_access"]
+    assert len(accesses) == 80 and all(e["value_hex"] == "22" for e in accesses)
+    assert len({e["hit"] for e in accesses}) == 80
+    tail, = [e for e in events if e["event"] == "history_after"]
+    assert tail["anchor"] == 2 and tail["host_pid"] == events[0]["pid"]
+    for row in (e for e in events if e["event"] == "plugin_exit"):
+        src, dst, fork = row["anchors"]
+        assert src["hits"] == 80 and src["watching"] == src["unchanged"] == 0
+        assert dst["hits"] == dst["pending"] == 0 and fork["hits"] == 1
+    assert len(report_records("lifetime.html")) == len(events)
+    assert not Path("lifetime.sock").exists()
+    print("OK  80 successive threads, no stale samples, frames, watches or cross-fork history")
 
 
 def fork_tests():
@@ -401,7 +896,7 @@ def fork_tests():
     addr = symbol("fork", "marker")
     for mode in [0, 1]:
         opts = (f"va={addr},once=0,control=fork.sock,stack=4096,async_write={mode},"
-                f"dumpva=rip,dumplen=8,dumpdir=dumps,out={LOG}")
+                f"dumpva=rip,dumplen=8,dumpdir=dumps,out={LOG},report=fork.html,report_bytes=8")
         run("qemu-x86_64", "-plugin", f"./libanchor.so,{opts}", "./fork", timeout=5)
         events = read_log()
         hits = [e for e in events if e["event"] == "anchor_hit"]
@@ -414,6 +909,8 @@ def fork_tests():
         assert child["dump_path"].endswith(f"-p{child['host_pid']}.bin")
         assert hits[0]["dump_path"] != hits[1]["dump_path"]
         assert payload(hits[0]) == payload(hits[1])
+        assert sum(h["report_embedded"] for h in hits) == 1
+        assert sum(x["event"] == "snapshot_data" for x in report_records("fork.html")) == 1
     print("OK  fork, independent child writes, JSONL integrity, parent socket lifetime")
 
 
@@ -451,6 +948,13 @@ def system_tests():
         assert [r["tid"] for r in h[:3]] == [500, 500, 501]
         assert all(r["rva"] == "0x1000" and r["process"] == "host.exe" and
                    r["pid"] == 1234 and int(r["regs"]["cs"], 16) & 3 == 3 for r in h)
+        split = system_command(target, f"./libanchor.so,out={LOG},guest_bits={bits},"
+                               f"{MARK},once=0,anchor=new,{MARK},cross_tb=0")
+        split[split.index("tcg")] = "tcg,one-insn-per-tb=on"
+        run(*split, expected=1)
+        summary = read_log()[-1]["anchors"]
+        assert [a["hits"] for a in summary] == [3, 0]
+        assert summary[0]["boundary_checks"] >= 3
         second_base = 0x7f8000040000 if bits == 64 else 0x40000
         assert [r["module_base"] for r in h[3:5]] == ["0x30000", hex(second_base)]
         assert h[4]["rip"] == hex(second_base + 0x1000)
@@ -464,7 +968,54 @@ def system_tests():
                        "dumpva=module_base,mode=pe,diff=pages,dedup=0,regs=eip")
         assert len(h) == 2 and all(r["baseline"] and r["snapshot_kind"] == "full" for r in h)
         assert h[1]["regs"]["eip"] == "0x41000" and payload(h[0]) == payload(h[1])
+        h, stats = execute(target, f"guest_bits={bits},module=demo.dll,rva=0x1000,"
+                           "dump.image=module_base:pe,dump.opcode=rip:4,dump.bad=rip:pe")
+        named = h[0]["dumps"]
+        assert payload(named["image"])[:2] == b"MZ" and len(payload(named["image"])) == 8192
+        assert payload(named["opcode"]) == bytes.fromhex("906687db")
+        assert named["bad"]["dump_error"] == "invalid_pe_header" and stats[0]["stored"] == 2
+        arg = f"./libanchor.so,out={LOG},guest_bits={bits},{MARK},history=32,history_after=2,callstack=8,once=0"
+        run(*system_command(target, arg), expected=1)
+        events = read_log()
+        points = [r for r in events if r["event"] == "anchor_hit"]
+        assert len(points) == 3 and all(r["callstack"][0]["module"] == r["module"] for r in points)
+        assert any(p.get("module") == "host.exe" for p in points[1]["history"])
+        assert len([r for r in events if r["event"] == "history_after"]) == 3
+        for scope in ("process", "thread"):
+            arg = (f"./libanchor.so,out={LOG},guest_bits={bits},{MARK},watch=0x29000,"
+                   f"watchlen=1,watch_scope={scope},user_only=1")
+            run(*system_command(target, arg), expected=1)
+            events = [r for r in read_log() if r["event"] == "memory_access"]
+            assert [r["tid"] for r in events] == ([500, 500, 501] if scope == "process" else [500, 500])
+            assert [r["module"] for r in events[:2]] == ["host.exe", "demo.dll"]
+            assert all(r["pid"] == 1234 and r["rva"] == "0x1004" and r["value_hex"] == "42" for r in events)
+            if scope == "process":
+                assert events[-1]["rip"] == hex(second_base + 0x1004)
+        for report, tid in (("first", 500), ("second", 501)):
+            execute(target, f"guest_bits={bits},module=demo.dll,rva=0x1000,tid={tid},"
+                    f"regs=rip,dumpva=module_base,mode=pe,report={report}.html")
+        report_engine("first.html", "system")
         print(f"OK  {bits}-bit ring 3, module+RVA relocation, process/PID/TID, expressions and PE")
+
+    h, stats = execute("system-x86_64", "module=demo.dll,rva=0x1000,tid=500,enable=end,"
+                       "anchor=new,name=end,enabled=0,module=demo.dll,rva=0x1000,tid=501")
+    assert len(h) == 1 and stats[1]["no_frame"] == 1 and stats[1]["reason"] == "different_thread"
+
+    # A full ring of high-address module records is larger than a typical
+    # Unix socket send buffer. A stalled pause peer must not hang the guest.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind("slow.sock")
+        listener.listen()
+        opts = ("guest_bits=64,module=demo.dll,rva=0x1000,tid=501,history=4096,"
+                "pause=1,sock=slow.sock,regs=0")
+        h, _ = execute("system-x86_64", opts)
+        assert len(h) == 1 and len(h[0]["history"]) == 4096 and h[0]["pause_requested"]
+        assert sum(x.get("rva") == "0x1100" for x in h[0]["history"]) >= 4090
+        listener.settimeout(3)
+        with listener.accept()[0] as peer:
+            assert peer.recv(1) == b"{"
+    Path("slow.sock").unlink()
+    print("OK  full 4096-block history and stalled notification reader")
 
     shutil.copyfile(FIXTURES.parents[1] / "examples" / "windows.ini", "example.ini")
     h, summary = execute("system-x86_64", f"config=example.ini,out={LOG}")
@@ -474,6 +1025,20 @@ def system_tests():
     assert h[0]["stack"]["read_len"] == 64 and payload(h[0])[:2] == b"MZ"
     print("OK  examples/windows.ini")
     system_control_test()
+
+    assemble("context", 64, rom=True, define="MANY_TIDS")
+    arg = (f"./libanchor.so,out={LOG},module=host.exe,rva=0x1000,onchange=1,once=0,regs=0,"
+           "watch=0x29000,watchlen=1,watch_scope=thread")
+    run(*system_command("system-x86_64", arg), expected=1)
+    events = read_log()
+    hits = [e for e in events if e["event"] == "anchor_hit"]
+    stats = events[-1]["anchors"][0]
+    assert [e["tid"] for e in hits] == list(range(1, 4099)) + [1]
+    assert stats["unchanged"] == 1 and stats["watching"] == 64
+    assert stats["watch_errors"] == 4098 - 64 and stats["watch_events"] == 66
+    assert hits[64]["watch_error"] == "too_many_ranges"
+    assert "watch_error" not in hits[-1] and hits[-1]["watch_shadow"]
+    print("OK  KERNEL_GS_BASE, 4098 thread IDs, change eviction and saturated watch table")
 
 
 def system_control_test():
@@ -563,6 +1128,7 @@ def control_tests():
 
     def toggle(guest):
         assert not command("stats")["anchors"][0]["active"]
+        assert command("why test")["anchors"][0]["reason"] == "disabled"
         assert command("disable")["error"] == "missing_anchor"
         assert command("enable missing")["error"] == "unknown_anchor"
         assert command("unknown all")["error"] == "unknown_command"
@@ -576,6 +1142,7 @@ def control_tests():
         assert command("enable all")["ok"]
         step(guest)
         assert not command("stats 0")["anchors"][0]["active"]
+        assert command("why")["anchors"][0]["reason"] == "count_exhausted"
         step(guest)
         assert command("stats")["anchors"][0]["hits"] == 2
         state = command("reset test")["anchors"][0]
@@ -589,12 +1156,56 @@ def control_tests():
         assert command("stats test")["anchors"][0]["hits"] == 0
 
     events = interactive(f"dumpdir=dumps,name=test,{MARK},enabled=0,count=2,every=2,"
-                         "every_per_vcpu=1,dumpva=rdi,dumplen=16,diff=pages", toggle)
+                         "every_per_vcpu=1,dumpva=rdi,dumplen=16,dump.head=rdi:4,diff=pages", toggle)
     hits = events[1:-1]
     assert [(h["generation"], h["hit"]) for h in hits] == [(0, 1), (0, 2), (1, 1)]
     assert hits[0]["stored"] and hits[1]["dedup_skipped"] and hits[2]["stored"]
     assert hits[0]["baseline"] and hits[2]["baseline"]
+    assert hits[1]["dumps"]["head"]["dedup_skipped"] and hits[2]["dumps"]["head"]["baseline"]
     assert events[-1]["anchors"][0]["hits"] == 0
+
+    def armed(guest):
+        step(guest)
+        step(guest)
+        state = command("why 0")["anchors"][0]
+        assert state["watching"] == 1 and state["watch_events"] == 2
+        assert state["reason"] == "watch_armed"
+        assert not command("unwatch 0")["anchors"][0]["watching"]
+        step(guest)
+        assert command("stats")["anchors"][0]["watch_events"] == 2
+        assert command("reset all")["anchors"][0]["watch_events"] == 0
+        step(guest)
+        assert command("disable 0")["anchors"][0]["watching"] == 0
+
+    events = interactive(f"{MARK},watch=rdi,watchlen=1", armed)
+    assert [r["generation"] for r in events if r["event"] == "memory_access"] == [0, 0, 1]
+
+    def reset_flow(guest):
+        state = command("why leave")["anchors"][0]
+        assert not state["active"] and state["reason"] == "waiting_for_source"
+        step(guest)
+        step(guest)
+        state = command("stats leave")["anchors"][0]
+        assert state["pending"] == 1 and state["active"]
+        assert command("why enter")["anchors"][0]["unchanged"] == 1
+        command("reset enter")
+        assert not command("stats leave")["anchors"][0]["pending"]
+        step(guest)
+        assert command("disable leave")["anchors"][0]["pending"] == 0
+        command("reset all")
+        assert command("why leave")["anchors"][0]["reason"] == "disabled"
+        command("enable leave")
+        step(guest)
+        assert command("stats leave")["anchors"][0]["pending"] == 1
+        assert command("reset leave")["anchors"][0]["pending"] == 0
+
+    events = interactive(f"name=enter,{MARK},once=0,onchange=rdi,history=2,history_after=1024,"
+                         "enable=leave,save.p=rdi,anchor=new,name=leave,enabled=0,va=0x40", reset_flow)
+    hits = [e for e in events if e["event"] == "anchor_hit"]
+    tails = [e for e in events if e["event"] == "history_after"]
+    assert [e["generation"] for e in hits] == [0, 1, 2]
+    assert [e["generation"] for e in tails] == [0, 1, 2]
+    assert all(t["reason"] == "reset" and not t["complete"] for t in tails[:2])
 
     def retry(guest):
         # Remove the directory after install. Return it while the writer
@@ -669,6 +1280,7 @@ def large_test():
     assert row["zero_holes_count"] == 18 and row["zero_holes_truncated"]
     assert row["zero_holes_bytes"] == 17 * 4096 + (17 << 20)
     assert row["read_len"] == size - row["zero_holes_bytes"]
+    assert len(missing_pages(row)) == 17 + (17 << 20) // 4096
     assert len(row["zero_holes"]) == 16 and stats[0]["partial_reads"] == 1
     assert read_log()[-1]["queue_peak_bytes"] == 0
     digest = hashlib.sha256()
@@ -728,22 +1340,43 @@ def main():
     parser.set_defaults(zstd=None)
     parser.add_argument("--large", action="store_true", help="verify a sparse 512 MiB Zstd dump")
     parser.add_argument("--bench", action="store_true", help="time repeated 16 MiB captures")
+    parser.add_argument("--browser", action="store_true", help="exercise the HTML viewer in headless Firefox")
+    parser.add_argument("--coverage", action="store_true", help="build anchor.c with GCC and measure coverage")
+    parser.add_argument("--checker", type=Path, help="path to anchor-check")
     args = parser.parse_args()
+    if args.browser and (args.system_only or args.bench_only or not shutil.which("node") or not shutil.which("firefox")):
+        parser.error("--browser requires the user-mode suite, Node.js 22+ and Firefox")
     if not __debug__:
         parser.error("Run Python without -O so assertions are enabled")
     src = args.source.resolve(strict=True)
+    checker = args.checker.resolve(strict=True) if args.checker else None
+    if args.coverage and (src.suffix != ".c" or checker or args.bench or args.bench_only):
+        parser.error("--coverage builds its own plugin and checker from anchor.c, without benchmarks")
     original = Path.cwd()
     with tempfile.TemporaryDirectory(prefix="anchor-check-") as work:
         try:
             os.chdir(work)
-            build(src, args.zstd)
+            build(src, args.zstd, args.coverage)
+            if args.coverage:
+                checker = Path.cwd() / "anchor-check"
+                run(checker, "--help")
             if not (args.system_only or args.bench_only):
                 user_tests()
+                expression_tests()
+                boundary_tests(checker)
                 hole_tests()
                 config_tests()
-                snapshot_tests(args.zstd)
+                zstd = snapshot_tests(args.zstd)
+                trace_tests()
+                watch_tests()
+                multiple_dumps()
+                link_tests()
+                report_tests(zstd, checker, args.browser)
+                write_failure_tests()
+                example_tests()
                 thread_tests()
                 fork_tests()
+                lifetime_tests()
                 control_tests()
             if not (args.user_only or args.bench_only):
                 system_tests()
@@ -751,6 +1384,8 @@ def main():
                 large_test()
             if args.bench or args.bench_only:
                 benchmark()
+            if args.coverage:
+                print_coverage(src)
         finally:
             os.chdir(original)
 

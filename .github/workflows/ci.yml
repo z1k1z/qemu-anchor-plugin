@@ -19,13 +19,18 @@ jobs:
         include:
           - compiler: gcc
             zstd: 'ON'
+            browser: 'ON'
           - compiler: clang
             zstd: 'OFF'
+            browser: 'OFF'
     steps:
       - name: Install build tools and QEMU
         run: |
           pacman -Syu --noconfirm --needed git gcc clang binutils cmake ninja pkgconf \
-            glib2 python zstd qemu-common qemu-system-x86 qemu-system-x86-firmware qemu-user
+            glib2 python nodejs zstd qemu-common qemu-system-x86 qemu-system-x86-firmware qemu-user
+      - name: Install Firefox for the offline viewer test
+        if: matrix.browser == 'ON'
+        run: pacman -S --noconfirm --needed firefox
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -34,9 +39,13 @@ jobs:
           CC: ${{ matrix.compiler }}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DANCHOR_WITH_ZSTD=${{ matrix.zstd }}
+            -DANCHOR_WITH_ZSTD=${{ matrix.zstd }} -DANCHOR_TEST_BROWSER=${{ matrix.browser }}
           cmake --build build
-      - name: Run both QEMU test suites
+      - name: Check examples and run both QEMU test suites
         run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^anchor-config'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^anchor-user$'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^anchor-system$'
+      - name: Measure coverage and check a 512 MiB snapshot
+        if: matrix.compiler == 'gcc'
+        run: python3 tests/check.py --coverage --with-zstd --large

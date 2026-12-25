@@ -60,7 +60,11 @@ protected:
     ljmp $0x18,$long_mode
 .code64
 long_mode:
+    .ifdef MANY_TIDS
+    mov $0xc0000102,%ecx # exercise the KERNEL_GS_BASE fallback
+    .else
     mov $0xc0000101,%ecx
+    .endif
     mov $0x20000,%eax
     xor %edx,%edx
     wrmsr
@@ -128,7 +132,12 @@ long_mode:
     movl $0x2000, \base+0xd0
     movw $3, \base+0xdc
     movl $0xdb876690, \base+0x1000
-    movb $0xc3, \base+0x1004
+    movl $0xc34202c6, \base+0x1004 # movb $0x42,(edx/rdx) then ret
+    .ifdef LONG_MODE
+    # A short loop at RVA 0x1100 fills the history ring in the last DLL.
+    movl $0xfc75c9ff, \base+0x1100 # dec ecx / jnz back
+    movb $0xc3, \base+0x1104
+    .endif
 .endm
     image 0x23000,0x50000,0x24000
     image 0x23100,0x30000,0x24100
@@ -159,7 +168,21 @@ long_mode:
 .endif
 
 user:
+    mov $0x29000, %edx
     mov $0x51000, %eax
+    .ifdef MANY_TIDS
+    movl $1, 0x20000+id_off+width
+    mov $4098, %ecx
+next_thread:
+    call *%rax
+    incl 0x20000+id_off+width
+    dec %ecx
+    jne next_thread
+    movl $1, 0x20000+id_off+width
+    call *%rax
+    call *%rax
+    jmp done
+    .endif
     .ifdef LONG_MODE
     call *%rax
     .else
@@ -177,12 +200,16 @@ user:
     movl $0x23200, 0x23000
     movl $0x23200, head+width
     .ifdef LONG_MODE
+    mov $4100, %ecx
+    movabs $0x7f8000041100, %rax
+    call *%rax
     movabs $0x7f8000041000, %rax
     call *%rax
     .else
     mov $0x41000, %eax
     call *%eax
     .endif
+done:
     xor %eax,%eax
     out %al, $0xf4
     hlt

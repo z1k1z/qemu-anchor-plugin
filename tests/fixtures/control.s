@@ -16,6 +16,8 @@ read_one:
 test_marker:
     nop
     xchg %bx,%bx
+    movb (%rdi),%al
+    movb %al,(%rdi)
 ready:
     mov $1,%eax
     mov $1,%edi

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <pthread.h>
 #ifdef ANCHOR_WITH_ZSTD
@@ -35,6 +36,13 @@ enum {
     PAGE_SIZE_FALLBACK  = 4096,
     MAX_STACK_BYTES     = 4096,
     MAX_VALUES          = 64,
+    MAX_NAMED_DUMPS     = 16,
+    MAX_FLOW_KEYS       = 4096,
+    MAX_TB_HISTORY      = 4096,
+    MAX_FRAMES          = 256,
+    MAX_WATCH_RANGES    = 64,
+    DEFAULT_WATCH_SHADOW = 65536,
+    MAX_PENDING_FRAMES  = 16384,
     PEB_CACHE_SLOTS     = 8,
     MAX_WRITE_RETRIES   = 10,
     MAX_PE_IMAGE_SIZE   = (512 << 20),
@@ -70,7 +78,8 @@ typedef struct {
     size_t len, read_len;
     size_t holes_count, holes_bytes;
     ByteRange holes[MAX_RECORDED_HOLES];
-    uint8_t *data;
+    uint8_t *data, *unreadable;
+    size_t page_count, first_offset;
 } Capture;
 
 typedef enum { DIFF_OFF, DIFF_RANGES, DIFF_PAGES } DiffMode;
@@ -92,16 +101,32 @@ typedef struct {
     uint64_t read_errors, write_errors, write_retries, partial_reads;
     uint64_t stored, duplicates, bytes_read, bytes_stored;
     uint64_t exec_us, processing_us;
+    uint64_t boundary_checks, boundary_mismatch, boundary_unreadable;
+    uint64_t time_filtered, privilege_filtered, module_filtered, process_filtered;
+    uint64_t rva_filtered, pid_filtered, tid_filtered;
+    uint64_t unchanged, change_errors, no_frame, save_errors, link_overflow;
+    uint64_t watch_events, watch_errors;
 } AnchorStats;
 
 typedef struct {
-    uint64_t va, cr3, hit, xxh64;
+    uint64_t va, cr3, hit, sample_hit, xxh64;
     size_t len;
     uint8_t *data;
     char *path, *sha256;
     double entropy;
-    gint64 used;
+    uint8_t *unreadable;
+    size_t page_count;
 } Snapshot;
+
+/* Deduplication, checkpoints and deltas belong to one named stream. */
+typedef struct {
+    char *name;
+    Expr *address, *length;
+    bool pe;
+    GHashTable *seen;
+    Snapshot prev;
+    uint64_t since_full;
+} DumpStream;
 
 typedef struct {
     char *basename;
@@ -109,11 +134,44 @@ typedef struct {
 } StoredDump;
 
 typedef struct {
+    uint64_t cr3, pid, thread;
+} FlowKey;
+
+typedef struct {
+    uint64_t hit, generation, valid;
+    uint64_t values[];
+} SavedFrame;
+
+typedef struct {
+    uint64_t value;
+    gint64 used;
+} ChangeSample;
+
+typedef struct {
+    FlowKey key;
+    uint64_t first, last, hit, events;
+    uint8_t *shadow, *unknown;
+} WatchRange;
+
+typedef struct AnchorConfig {
     int id;
     char *name;
     bool enabled;
+    char *enable_name;
+    struct AnchorConfig *source, *target;
+    GPtrArray *saves;
+    GHashTable *frames, *last_values;
+    uint64_t pending;
+    bool blocked;
+    Expr *onchange;
+    Expr *watch, *watchlen;
+    unsigned watchmode;
+    bool watch_thread, watch_options;
+    uint64_t watch_count, watch_min, watch_max, watching, watch_shadow;
+    GPtrArray *ranges;
+    GMutex watch_mutex;
 
-    bool use_sig;
+    bool use_sig, cross_tb;
     uint8_t sig[MAX_SIG_LEN];
     uint8_t mask[MAX_SIG_LEN];
     size_t sig_len;
@@ -134,6 +192,7 @@ typedef struct {
     char **selected_regs;
     GPtrArray *values;
     size_t stack_bytes;
+    unsigned history, history_after, callstack;
     bool pause_on_hit, exit_on_hit;
     bool needs_context;
 
@@ -144,15 +203,20 @@ typedef struct {
     uint64_t match_attempt, generation;
     struct qemu_plugin_scoreboard *vcpu_attempt;
     AnchorStats stats;
-    GHashTable *seen;
-    Snapshot prev;
+    DumpStream primary;
+    GPtrArray *dumps;
+    uint64_t full_every;
+    bool page_map;
     GMutex diff_mutex;
 } AnchorConfig;
 
 /* Only the execution callback reads QEMU state. Jobs own all buffers and
  * the unfinished JSON object until processing and (if needed) storage finish. */
-typedef struct {
+typedef struct WriteJob {
     AnchorConfig *ac;
+    DumpStream *stream;
+    struct WriteJob *next;
+    uint64_t total_bytes;
     char *filepath;
     Capture capture;
     size_t req_len;
@@ -167,10 +231,17 @@ typedef struct {
     uint64_t rip, cr3, base, rva, image_base, pid, tid, walks;
     uint32_t module_size;
     char *module, *process;
+    FlowKey key;
+    SavedFrame *input;
+    bool had_sample;
+    uint64_t before, current;
+    GString *link_json;
+    GPtrArray *modules;
 } GuestContext;
 
 typedef struct {
     uint32_t anchor_id;
+    bool verify_sig;
     uint64_t insn_vaddr;
     uint64_t tb_vaddr;
     uint8_t bytes[16];
@@ -201,6 +272,10 @@ static AnchorConfig anchors[MAX_ANCHORS];
 static int num_anchors = 0;
 static uint32_t active_anchors;
 static uint32_t signature_anchors, configured_anchors;
+static uint32_t linked_targets;
+static uint32_t armed_watches;
+static unsigned watch_types;
+static GMutex flow_mutex;
 static uint32_t by_first_byte[256];
 static uint32_t by_address[256];
 static bool system_emulation;
@@ -223,10 +298,17 @@ static PebWalkConfig peb_cfg = {
 
 static char *dump_dir = NULL;
 static char *log_path = NULL;
+static char *report_path;
+static int report_fd = -1;
+static bool report_failed;
+static uint64_t report_bytes = 128U << 20;
+static uint64_t *report_remaining;
 static char *notify_sock_path = NULL;
 static int log_fd = -1;
 static pid_t host_pid;
-static bool fork_child;
+static bool fork_child, thread_state;
+static gint child_needs_reset;
+static void reset_child_state(void);
 static GMutex log_mutex;
 static gint64 start_us;
 static gint sock_err_logged = 0;
@@ -262,6 +344,7 @@ static GMutex callsite_mutex;
 static GHashTable *callsite_pool = NULL;
 
 static uint64_t history_bytes;
+static GQueue history_lru = G_QUEUE_INIT;
 
 typedef struct {
     int bits;
@@ -409,10 +492,13 @@ static void append_json_escaped(GString *str, const char *s)
     }
 }
 
+static void report_line(const char *json);
+
 static void log_json_line(const char *json_str)
 {
     static bool reported_error;
     g_mutex_lock(&log_mutex);
+    if (report_fd >= 0) report_line(json_str);
     if (log_fd >= 0) {
         /* One write per line in the usual case, including across a user-mode
          * fork where the processes share an open file description. */
@@ -460,6 +546,84 @@ static bool write_all(int fd, const uint8_t *data, size_t len, size_t *written)
         *written += (size_t)n;
         data += n;
         len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool write_report_header(int fd);
+
+static bool open_report(void)
+{
+    g_autofree char *dir = g_path_get_dirname(report_path);
+    g_autofree char *tmp = g_build_filename(dir, ".anchor-report-XXXXXX", NULL);
+    if (g_mkdir_with_parents(dir, 0700) != 0) goto fail;
+    /* A user-mode child appends to the same HTML, sharing its byte limit. */
+    void *budget = mmap(NULL, sizeof(*report_remaining), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (budget == MAP_FAILED) goto fail;
+    report_remaining = budget;
+    *report_remaining = report_bytes;
+    report_fd = g_mkstemp_full(tmp, O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+    if (report_fd < 0) goto fail;
+    if (!write_report_header(report_fd)) goto fail;
+    if (!rename(tmp, report_path)) return true;
+fail:
+    fprintf(stderr, "[anchor] Cannot open report %s: %s\n", report_path, g_strerror(errno));
+    if (report_fd >= 0) {
+        close(report_fd);
+        report_fd = -1;
+        unlink(tmp);
+    }
+    return false;
+}
+
+/* Called under log_mutex. Each record gets a single write in the usual
+ * case. Escaping '<' also prevents </script> and HTML comment injection. */
+static void report_line(const char *json)
+{
+    if (report_failed) return;
+    g_autoptr(GString) line = g_string_new("<script type=\"application/json\" data-anchor>");
+    for (const char *p = json; ; ) {
+        const char *end = strchr(p, '<');
+        if (!end) { g_string_append(line, p); break; }
+        g_string_append_len(line, p, end - p);
+        g_string_append(line, "\\u003c");
+        p = end + 1;
+    }
+    g_string_append(line, "</script>\n");
+    size_t written = 0;
+    if (!write_all(report_fd, (const uint8_t *)line->str, line->len, &written)) {
+        fprintf(stderr, "[anchor] Cannot write report %s: %s\n", report_path, g_strerror(errno));
+        report_failed = true;
+    }
+}
+
+/* The writer embeds uncompressed payloads, including only changed ranges
+ * of deltas. Keep the temporary base64 buffers bounded even for large PEs. */
+static bool embed_dump(const char *name, const uint8_t *data, GArray *spans, size_t payload)
+{
+    uint64_t left = STAT_LOAD(*report_remaining);
+    do {
+        if (payload > left) return false;
+    } while (!__atomic_compare_exchange_n(report_remaining, &left, left - payload, true,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    size_t pos = 0;
+    for (guint i = 0; i < spans->len; i++) {
+        ByteRange r = g_array_index(spans, ByteRange, i);
+        for (size_t rel = 0; rel < r.len; ) {
+            size_t len = MIN(r.len - rel, (size_t)(192 << 10));
+            g_autofree char *b64 = g_base64_encode(data + r.off + rel, len);
+            g_autoptr(GString) row = g_string_new("{\"event\":\"snapshot_data\"");
+            json_string(row, "file", name);
+            g_string_append_printf(row, ",\"offset\":%zu,\"data\":\"%s\"}", pos, b64);
+            g_mutex_lock(&log_mutex);
+            report_line(row->str);
+            bool ok = !report_failed;
+            g_mutex_unlock(&log_mutex);
+            if (!ok) return false;
+            pos += len;
+            rel += len;
+        }
     }
     return true;
 }
@@ -552,7 +716,7 @@ static gpointer writer_thread_func(gpointer data)
         g_mutex_unlock(&writer_mutex);
 
         if (!job) break;
-        size_t len = job->capture.len;
+        uint64_t len = job->total_bytes;
         finish_dump(job, false);
 
         g_mutex_lock(&writer_mutex);
@@ -577,17 +741,17 @@ static void flush_writer_queue(void)
 static void submit_dump_write(WriteJob *job, bool force_sync)
 {
     g_mutex_lock(&submit_mutex);
-    if (!g_atomic_int_get(&writer_running) || force_sync || job->capture.len > queue_bytes_limit) {
+    if (!g_atomic_int_get(&writer_running) || force_sync || job->total_bytes > queue_bytes_limit) {
         flush_writer_queue();
         finish_dump(job, force_sync);
     } else {
         g_mutex_lock(&writer_mutex);
         while (writer_inflight >= MAX_WRITER_QUEUE ||
-               writer_bytes > queue_bytes_limit - job->capture.len) {
+               writer_bytes > queue_bytes_limit - job->total_bytes) {
             g_cond_wait(&writer_done_cond, &writer_mutex);
         }
         writer_inflight++;
-        writer_bytes += job->capture.len;
+        writer_bytes += job->total_bytes;
         writer_peak_bytes = MAX(writer_peak_bytes, writer_bytes);
         g_queue_push_tail(&writer_queue, job);
         g_cond_signal(&writer_cond);
@@ -984,7 +1148,7 @@ static size_t match_deref_func_prefix(const char *token, size_t len, size_t dere
 }
 
 typedef enum {
-    EX_LITERAL, EX_IP, EX_REG, EX_LOAD, EX_NEG, EX_INVERT, EX_NOT,
+    EX_LITERAL, EX_IP, EX_REG, EX_SAVED, EX_LOAD, EX_NEG, EX_INVERT, EX_NOT,
     EX_MODULE_BASE, EX_MODULE_SIZE, EX_RVA, EX_PROCESS_BASE, EX_PID, EX_TID,
     EX_ADD, EX_SUB, EX_AND, EX_XOR, EX_OR,
     EX_EQ, EX_NE, EX_LT, EX_LE, EX_GT, EX_GE, EX_ALL, EX_ANY
@@ -1045,11 +1209,23 @@ static void check_anchor_registers(void)
     for (int i = 0; i < num_anchors; i++) {
         const AnchorConfig *ac = &anchors[i];
         check_expr_registers(i, ac->condition);
+        check_expr_registers(i, ac->onchange);
+        check_expr_registers(i, ac->watch);
+        check_expr_registers(i, ac->watchlen);
+        for (guint j = 0; ac->saves && j < ac->saves->len; j++) {
+            const NamedValue *v = g_ptr_array_index(ac->saves, j);
+            check_expr_registers(i, v->expr);
+        }
         check_expr_registers(i, ac->dumpva);
         check_expr_registers(i, ac->dumplen);
         for (guint j = 0; ac->values && j < ac->values->len; j++) {
             const NamedValue *v = g_ptr_array_index(ac->values, j);
             check_expr_registers(i, v->expr);
+        }
+        for (guint j = 0; ac->dumps && j < ac->dumps->len; j++) {
+            const DumpStream *d = g_ptr_array_index(ac->dumps, j);
+            check_expr_registers(i, d->address);
+            check_expr_registers(i, d->length);
         }
         for (size_t j = 0; ac->selected_regs && ac->selected_regs[j]; j++)
             check_register(i, ac->selected_regs[j]);
@@ -1084,6 +1260,8 @@ static const BinaryOp binary_ops[] = {
     { "+", EX_ADD, 7 }, { "-", EX_SUB, 7 }
 };
 
+static bool valid_identifier(const char *name);
+
 static Expr *parse_expr(char *text, bool condition, unsigned depth, ParseInfo *info)
 {
     if (depth > MAX_EXPR_DEPTH) {
@@ -1102,6 +1280,12 @@ static Expr *parse_expr(char *text, bool condition, unsigned depth, ParseInfo *i
     int nesting = 0;
     bool additive = false, bitwise = false;
     for (char *cursor = text; *cursor; cursor++) {
+        if (cursor[0] == '$' && cursor[1] == '{') {
+            char *end = strchr(cursor + 2, '}');
+            if (!end) { info->error = "unclosed saved name"; return NULL; }
+            cursor = end;
+            continue;
+        }
         if (*cursor == '(' || *cursor == '[') nesting++;
         else if (*cursor == ')' || *cursor == ']') nesting--;
         if (nesting || !strchr("|&^+-!=<>", *cursor)) continue;
@@ -1175,6 +1359,14 @@ static Expr *parse_expr(char *text, bool condition, unsigned depth, ParseInfo *i
             node->value = width;
             node->left = parse_expr(text + offset, false, depth + 1, info);
             if (!node->left) goto fail;
+        } else if (len >= 4 && text[0] == '$' && text[1] == '{' && text[len - 1] == '}') {
+            text[len - 1] = '\0';
+            if (!valid_identifier(text + 2)) { info->error = "invalid saved name"; goto fail; }
+            node->op = EX_SAVED;
+            node->reg = g_strdup(text + 2);
+        } else if (text[0] == '$' && valid_identifier(text + 1)) {
+            node->op = EX_SAVED;
+            node->reg = g_strdup(text + 1);
         } else if (op != EX_LITERAL) {
             node->op = op;
         } else if (!is_known_x86_reg_name(text)) {
@@ -1232,6 +1424,10 @@ static bool eval_expr(const Expr *expr, const GuestContext *ctx, uint64_t *resul
     if (expr->op == EX_LITERAL) { *result = expr->value; return true; }
     if (expr->op == EX_IP) { *result = ctx->rip & expr->value; return true; }
     switch (expr->op) {
+    case EX_SAVED:
+        if (!ctx->input || !(ctx->input->valid & (UINT64_C(1) << expr->value))) return false;
+        *result = ctx->input->values[expr->value];
+        return true;
     case EX_MODULE_BASE: *result = ctx->base; return ctx->module != NULL;
     case EX_MODULE_SIZE: *result = ctx->module_size; return ctx->module != NULL;
     case EX_RVA: *result = ctx->rva; return ctx->module != NULL;
@@ -1505,6 +1701,7 @@ static void resolve_guest_context(GuestContext *ctx)
         if (cacheable) cache_modules(&key, now, mods);
     }
     ctx->walks = STAT_LOAD(peb_walk_total);
+    ctx->modules = g_ptr_array_ref(mods);
     const PebModuleEntry *hit = lookup_module_in_array(mods, ctx->rip);
     if (hit) {
         ctx->module = g_strdup(hit->name);
@@ -1528,10 +1725,189 @@ static void resolve_guest_context(GuestContext *ctx)
 static void clear_guest_context(GuestContext *ctx)
 {
     g_free(ctx->module);
+    g_clear_pointer(&ctx->modules, g_ptr_array_unref);
     g_free(ctx->process);
+    g_free(ctx->input);
+    if (ctx->link_json) g_string_free(ctx->link_json, TRUE);
 }
 
 G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(GuestContext, clear_guest_context)
+
+static void append_pc(GString *json, uint64_t pc, GPtrArray *modules)
+{
+    g_string_append_printf(json, "{\"pc\":\"0x%llx\"", (unsigned long long)pc);
+    const PebModuleEntry *m = lookup_module_in_array(modules, pc);
+    if (m) {
+        json_string(json, "module", m->name);
+        g_string_append_printf(json, ",\"rva\":\"0x%llx\"", (unsigned long long)(pc - m->base));
+    }
+    g_string_append_c(json, '}');
+}
+
+/* Walk an actual EBP/RBP chain. Don't turn arbitrary words on the stack
+ * into alleged return addresses when frame pointers are absent. */
+static void append_callstack(GString *json, const GuestContext *ctx, uint64_t sp, unsigned limit)
+{
+    unsigned width = peb_cfg.guest_bits == 32 ? 4 : 8;
+    uint64_t high = width == 4 ? UINT32_MAX : UINT64_MAX;
+    uint64_t fp = 0;
+    const char *stop = "limit";
+    g_string_append(json, ",\"callstack\":[");
+    append_pc(json, ctx->rip, ctx->modules);
+    if (!read_reg_u64(width == 4 ? "ebp" : "rbp", &fp)) stop = "unavailable";
+    else for (unsigned i = 1; i < limit; i++) {
+        if (!fp) { stop = "end"; break; }
+        if (fp < sp || fp > high - (2 * width - 1) || fp % width) {
+            stop = "invalid_frame";
+            break;
+        }
+        uint64_t next, ret;
+        if (!read_guest_value(fp, width, &next) || !read_guest_value(fp + width, width, &ret)) {
+            stop = "unreadable";
+            break;
+        }
+        if (!ret) { stop = "end"; break; }
+        g_string_append_c(json, ',');
+        append_pc(json, ret, ctx->modules);
+        if (!next) { stop = "end"; break; }
+        if (next <= fp || next - fp < 2 * width) { stop = "invalid_frame"; break; }
+        fp = next;
+    }
+    g_string_append_c(json, ']');
+    json_string(json, "callstack_stop", stop);
+}
+
+/* One circular buffer per vCPU, shared by all interested anchors. Follow-up
+ * requests keep sequence numbers rather than a private copy of every TB. */
+typedef struct {
+    uint64_t start, hit, generation;
+    GPtrArray *modules;
+} TraceRequest;
+
+typedef struct {
+    unsigned vcpu;
+    uint64_t seq, cr3;
+    uint64_t floor[MAX_ANCHORS];
+    uint32_t pending;
+    GQueue requests[MAX_ANCHORS];
+    uint64_t pcs[];
+} TraceRing;
+
+static unsigned trace_size;
+static struct qemu_plugin_scoreboard *trace_slots;
+static GPtrArray *trace_rings;
+static GMutex trace_mutex;
+
+static TraceRing *get_ring(unsigned vcpu)
+{
+    TraceRing **slot = qemu_plugin_scoreboard_find(trace_slots, vcpu);
+    if (!*slot) {
+        TraceRing *ring = g_malloc0(sizeof(TraceRing) + trace_size * sizeof(uint64_t));
+        ring->vcpu = vcpu;
+        g_mutex_lock(&trace_mutex);
+        g_ptr_array_add(trace_rings, ring);
+        g_mutex_unlock(&trace_mutex);
+        *slot = ring;
+    }
+    return *slot;
+}
+
+static void append_blocks(GString *json, const TraceRing *ring, GPtrArray *mods,
+                          uint64_t start, uint64_t count)
+{
+    g_string_append_c(json, '[');
+    for (uint64_t i = 0; i < count; i++) {
+        if (i) g_string_append_c(json, ',');
+        append_pc(json, ring->pcs[(start + i) % trace_size], mods);
+    }
+    g_string_append_c(json, ']');
+}
+
+static void free_trace_request(gpointer data)
+{
+    TraceRequest *r = data;
+    g_clear_pointer(&r->modules, g_ptr_array_unref);
+    g_free(r);
+}
+
+static void emit_tails(TraceRing *ring, const char *stop)
+{
+    uint32_t mask = ring->pending;
+    while (mask) {
+        unsigned id = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1;
+        const AnchorConfig *ac = &anchors[id];
+        GQueue *queue = &ring->requests[id];
+        while (!g_queue_is_empty(queue)) {
+            TraceRequest *r = g_queue_peek_head(queue);
+            uint64_t n = ring->seq - r->start;
+            const char *reason = r->generation != ac->generation ? "reset" : stop;
+            if (!reason && n < ac->history_after) break;
+            g_queue_pop_head(queue);
+            GString *json = g_string_new(NULL);
+            g_string_append_printf(json, "{\"event\":\"history_after\",\"schema_version\":2,"
+                "\"ts\":%lld,\"anchor\":%u,\"hit\":%llu,\"generation\":%llu,\"vcpu\":%u,"
+                "\"complete\":%s,\"history_after\":", (long long)g_get_real_time(), id,
+                (unsigned long long)r->hit, (unsigned long long)r->generation, ring->vcpu,
+                reason ? "false" : "true");
+            append_blocks(json, ring, r->modules, r->start + 1, n);
+            if (reason) json_string(json, "reason", reason);
+            if (!system_emulation) g_string_append_printf(json, ",\"host_pid\":%d", (int)host_pid);
+            g_string_append_c(json, '}');
+            log_json_line(json->str);
+            g_string_free(json, TRUE);
+            free_trace_request(r);
+        }
+        if (g_queue_is_empty(queue)) ring->pending &= ~(UINT32_C(1) << id);
+    }
+}
+
+static void close_trace(TraceRing *ring, const char *reason)
+{
+    if (ring->pending) emit_tails(ring, reason);
+    ring->seq = 0;
+    memset(ring->floor, 0, sizeof(ring->floor));
+}
+
+static void record_tb(unsigned vcpu, void *pc)
+{
+    if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
+    if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
+    TraceRing *ring = get_ring(vcpu);
+    if (system_emulation) {
+        uint64_t cr3 = 0;
+        read_reg_u64("cr3", &cr3);
+        cr3 &= UINT64_C(0x7ffffffffffff000);
+        if (ring->cr3 != cr3) {
+            close_trace(ring, "address_space_changed");
+            ring->cr3 = cr3;
+        }
+    }
+    if (ring->pending && control_fd >= 0) emit_tails(ring, NULL);
+    ring->pcs[++ring->seq % trace_size] = (uintptr_t)pc;
+    if (ring->pending) emit_tails(ring, NULL);
+    if (control_fd >= 0) g_rw_lock_reader_unlock(&control_gate);
+}
+
+static void capture_history(GString *json, const AnchorConfig *ac, const GuestContext *ctx,
+                            unsigned vcpu, uint64_t hit)
+{
+    TraceRing *ring = get_ring(vcpu);
+    if (ac->history) {
+        uint64_t seen = ring->seq - ring->floor[ac->id];
+        uint64_t count = seen ? MIN(seen - 1, ac->history) : 0;
+        g_string_append(json, ",\"history\":");
+        append_blocks(json, ring, ctx->modules, ring->seq - count, count);
+    }
+    if (ac->history_after) {
+        TraceRequest *r = g_new0(TraceRequest, 1);
+        *r = (TraceRequest){ ring->seq, hit, ac->generation,
+                             ctx->modules ? g_ptr_array_ref(ctx->modules) : NULL };
+        g_queue_push_tail(&ring->requests[ac->id], r);
+        ring->pending |= UINT32_C(1) << ac->id;
+        g_string_append_printf(json, ",\"history_after_requested\":%u", ac->history_after);
+    }
+}
 
 static bool inspect_pe_header(
     uint64_t base_va,
@@ -1609,12 +1985,36 @@ static void record_zero_hole(Capture *res, size_t off, size_t len)
     res->holes_bytes += len;
 }
 
+/* Bit i is one for an unreadable guest page. The first and last pages
+ * may be partial. Keep all bits even if the short zero_holes list fills. */
+static void mark_unreadable(Capture *c, size_t offset, bool to_end)
+{
+    size_t first = (offset + c->first_offset) / PAGE_SIZE_FALLBACK;
+    if (!c->unreadable) c->unreadable = g_malloc0((c->page_count + 7) / 8);
+    size_t end = to_end ? c->page_count : first + 1;
+    for (size_t i = first; i < end; i++) c->unreadable[i / 8] |= (uint8_t)(1U << (i % 8));
+}
+
+static void append_page_map(GString *json, const Capture *c)
+{
+    if (!c->page_count) return;
+    size_t len = (c->page_count + 7) / 8;
+    uint8_t *zeros = c->unreadable ? NULL : g_malloc0(len);
+    g_autofree char *map = g_base64_encode(c->unreadable ? c->unreadable : zeros, len);
+    g_free(zeros);
+    g_string_append_printf(json, ",\"page_map\":{\"page_size\":%d,\"first_offset\":%zu,"
+                           "\"count\":%zu,\"unreadable\":\"%s\"}",
+                           PAGE_SIZE_FALLBACK, c->first_offset, c->page_count, map);
+}
+
 /* Probe large runs first. On failure subdivide only the failed run, down to
  * guest page boundaries. A completely inaccessible range never becomes a
  * successful dump of zeros. */
 static bool capture_guest_memory(uint64_t va, size_t total, HolePolicy policy, Capture *res)
 {
     if (!total || va > UINT64_MAX - (total - 1)) return false;
+    res->first_offset = va & (PAGE_SIZE_FALLBACK - 1);
+    res->page_count = (res->first_offset + total + PAGE_SIZE_FALLBACK - 1) / PAGE_SIZE_FALLBACK;
     g_autoptr(GByteArray) buf = g_byte_array_new();
     size_t offset = 0, chunk_end = 0, sub_end = 0;
     while (offset < total) {
@@ -1635,8 +2035,10 @@ static bool capture_guest_memory(uint64_t va, size_t total, HolePolicy policy, C
                 if (request <= SUBCHUNK_SIZE) sub_end = offset + request;
                 continue;
             }
+            bool stop = policy == HOLES_LEGACY && (!res->len || offset + request - res->len >= (16U << 20));
+            mark_unreadable(res, offset, stop);
             offset += request;
-            if (policy == HOLES_LEGACY && (!res->len || offset - res->len >= (16U << 20))) break;
+            if (stop) break;
             continue;
         }
         if (!res->data && !offset && request == total) {
@@ -1688,37 +2090,60 @@ static void append_decimal(GString *json, const char *name, double value)
 static void clear_snapshot(Snapshot *prev)
 {
     history_bytes -= prev->len;
+    if (prev->data) g_queue_remove(&history_lru, prev);
+    g_free(prev->unreadable);
     g_free(prev->data);
     g_free(prev->path);
     g_free(prev->sha256);
     *prev = (Snapshot){ 0 };
 }
 
-/* Keep at most one exact baseline per anchor. Eviction or a different
- * address space starts a new full snapshot, never an orphaned delta. */
+static void reset_stream(DumpStream *stream)
+{
+    clear_snapshot(&stream->prev);
+    if (stream->seen) g_hash_table_remove_all(stream->seen);
+    stream->since_full = 0;
+}
+
+static void clear_stream(DumpStream *stream)
+{
+    clear_snapshot(&stream->prev);
+    g_clear_pointer(&stream->seen, g_hash_table_destroy);
+}
+
+static void free_stream(gpointer ptr)
+{
+    DumpStream *d = ptr;
+    clear_stream(d);
+    free_expr(d->address);
+    free_expr(d->length);
+    g_free(d->name);
+    g_free(d);
+}
+
+/* Only the writer or a synchronous submitter with a drained queue touches
+ * the LRU. An evicted stream restarts with a full image. */
 static void remember_snapshot(WriteJob *job, const char *path, uint64_t hit,
                               uint64_t hash, const char *sha256, double entropy)
 {
     AnchorConfig *ac = job->ac;
     Capture *c = &job->capture;
+    Snapshot *prev = &job->stream->prev;
     if (ac->diff == DIFF_OFF && !(dedup_enabled && (opt_sha256 || opt_entropy))) return;
-    clear_snapshot(&ac->prev);
+    clear_snapshot(prev);
     if (c->len > history_limit) return;
     while (history_bytes > history_limit - c->len) {
-        Snapshot *oldest = NULL;
-        for (int i = 0; i < num_anchors; i++) {
-            Snapshot *p = &anchors[i].prev;
-            if (p->data && (!oldest || p->used < oldest->used)) oldest = p;
-        }
+        Snapshot *oldest = g_queue_peek_head(&history_lru);
         if (!oldest) return;
         clear_snapshot(oldest);
     }
-    ac->prev = (Snapshot){
-        .va = job->va, .cr3 = job->cr3, .hit = hit, .xxh64 = hash,
+    *prev = (Snapshot){
+        .va = job->va, .cr3 = job->cr3, .hit = hit, .sample_hit = job->hit, .xxh64 = hash,
         .len = c->len, .data = g_steal_pointer(&c->data),
         .path = g_strdup(path), .sha256 = g_strdup(sha256), .entropy = entropy,
-        .used = g_get_monotonic_time()
+        .unreadable = g_steal_pointer(&c->unreadable), .page_count = c->page_count
     };
+    g_queue_push_tail(&history_lru, prev);
     history_bytes += c->len;
 }
 
@@ -1765,7 +2190,8 @@ static void process_dump(WriteJob *job, bool force_sync)
     AnchorConfig *ac = job->ac;
     Capture *c = &job->capture;
     GString *json = job->json;
-    Snapshot *prev = &ac->prev;
+    DumpStream *stream = job->stream;
+    Snapshot *prev = &stream->prev;
     bool comparable = prev->data && prev->va == job->va &&
                       prev->cr3 == job->cr3 && prev->len == c->len;
     bool same = comparable && memcmp(prev->data, c->data, c->len) == 0;
@@ -1800,7 +2226,16 @@ static void process_dump(WriteJob *job, bool force_sync)
 
     g_autoptr(GArray) spans = g_array_new(FALSE, FALSE, sizeof(ByteRange));
     size_t payload = c->len;
-    bool delta = ac->diff == DIFF_PAGES && comparable;
+    bool checkpoint = ac->full_every && (!comparable || stream->since_full >= ac->full_every);
+    bool delta = ac->diff == DIFF_PAGES && comparable && !checkpoint;
+    if (checkpoint) g_string_append(json, ",\"checkpoint\":true");
+    if (comparable && ac->diff != DIFF_OFF) {
+        bool change = prev->page_count != c->page_count ||
+                      !!prev->unreadable != !!c->unreadable ||
+                      (prev->unreadable && memcmp(prev->unreadable, c->unreadable,
+                                                (c->page_count + 7) / 8));
+        if (change) g_string_append(json, ",\"page_map_changed\":true");
+    }
     if (ac->diff != DIFF_OFF) {
         if (comparable) {
             size_t changed = changed_ranges(prev, c, same, spans, json);
@@ -1810,6 +2245,9 @@ static void process_dump(WriteJob *job, bool force_sync)
                                    (changed + PAGE_SIZE_FALLBACK - 1) / PAGE_SIZE_FALLBACK,
                                    PAGE_SIZE_FALLBACK);
             json_string(json, "base_path", prev->path);
+            /* A duplicate can have a different page map from its backing file. */
+            if (prev->sample_hit != prev->hit)
+                g_string_append_printf(json, ",\"previous_hit\":%llu", (unsigned long long)prev->sample_hit);
             append_ranges(json, "changed_ranges", (ByteRange *)spans->data, spans->len);
             if (opt_entropy) append_decimal(json, "entropy_delta", entropy - prev->entropy);
             if (delta) payload = changed;
@@ -1825,10 +2263,10 @@ static void process_dump(WriteJob *job, bool force_sync)
 
     g_autofree char *key = NULL;
     StoredDump *found = NULL;
-    if (ac->seen) {
+    if (stream->seen) {
         key = g_strdup_printf("%zu:%016llx:%s", c->len, (unsigned long long)hash,
                               sha256 ? sha256 : "");
-        found = g_hash_table_lookup(ac->seen, key);
+        if (!checkpoint) found = g_hash_table_lookup(stream->seen, key);
     }
     if (found) {
         STAT_ADD(ac->stats.duplicates, 1);
@@ -1836,6 +2274,7 @@ static void process_dump(WriteJob *job, bool force_sync)
                                "\"dedup_skipped\":true,\"dedup_hit\":%llu",
                                (unsigned long long)found->hit);
         json_string(json, "dedup_of", found->basename);
+        stream->since_full++;
         remember_snapshot(job, found->basename, found->hit, hash, sha256, entropy);
         return;
     }
@@ -1875,25 +2314,44 @@ static void process_dump(WriteJob *job, bool force_sync)
                            payload, written);
     json_string(json, "dump_path", job->filepath);
     g_autofree char *basename = g_path_get_basename(job->filepath);
-    if (ac->seen) {
+    if (report_fd >= 0) {
+        bool embedded = embed_dump(basename, c->data, spans, payload);
+        g_string_append_printf(json, ",\"report_embedded\":%s", embedded ? "true" : "false");
+    }
+    if (stream->seen) {
         StoredDump *entry = g_new0(StoredDump, 1);
         entry->basename = g_strdup(basename);
         entry->hit = job->hit;
-        g_hash_table_insert(ac->seen, g_steal_pointer(&key), entry);
+        if (checkpoint) g_hash_table_remove_all(stream->seen);
+        g_hash_table_insert(stream->seen, g_steal_pointer(&key), entry);
     }
+    stream->since_full = delta ? stream->since_full + 1 : 1;
     remember_snapshot(job, basename, job->hit, hash, sha256, entropy);
 }
 
 static void finish_dump(WriteJob *job, bool force_sync)
 {
     gint64 started = g_get_monotonic_time();
-    process_dump(job, force_sync);
+    if (job->capture.data) process_dump(job, force_sync);
+    if (job->next) g_string_append(job->json, ",\"dumps\":{");
+    for (WriteJob *item = job->next, *next; item; item = next) {
+        next = item->next;
+        if (item->capture.data) process_dump(item, force_sync);
+        g_string_append_len(job->json, item->json->str, (gssize)item->json->len);
+        g_string_append(job->json, next ? "}," : "}}");
+        g_string_free(item->json, TRUE);
+        g_free(item->capture.data);
+        g_free(item->capture.unreadable);
+        g_free(item->filepath);
+        g_free(item);
+    }
     g_string_append_c(job->json, '}');
     log_json_line(job->json->str);
     STAT_ADD(job->ac->stats.processing_us, g_get_monotonic_time() - started);
     if (job->notify) notify_external_orchestrator(job->json->str);
     g_string_free(job->json, TRUE);
     g_free(job->capture.data);
+    g_free(job->capture.unreadable);
     g_free(job->filepath);
     g_free(job);
 }
@@ -1906,23 +2364,166 @@ static bool matches_name(const char *filter, const char *name)
     return !strcmp(filter, folded);
 }
 
+static guint flow_hash(gconstpointer ptr)
+{
+    const FlowKey *k = ptr;
+    uint64_t x = k->cr3 ^ (k->pid * 31) ^ (k->thread * 65537);
+    return (guint)(x ^ (x >> 32));
+}
+
+static gboolean flow_equal(gconstpointer lhs, gconstpointer rhs)
+{
+    const FlowKey *a = lhs, *b = rhs;
+    return a->cr3 == b->cr3 && a->pid == b->pid && a->thread == b->thread;
+}
+
+static FlowKey thread_key(const GuestContext *ctx, unsigned vcpu)
+{
+    return (FlowKey){ ctx->cr3 & UINT64_C(0x7ffffffffffff000),
+                      system_emulation ? ctx->pid : (uint64_t)host_pid,
+                      ctx->tid ? ctx->tid : (UINT64_C(1) << 63) | vcpu };
+}
+
+static void refresh_active(AnchorConfig *ac)
+{
+    uint32_t bit = UINT32_C(1) << ac->id;
+    bool armed = ac->source ? !ac->blocked && STAT_LOAD(ac->pending) : ac->enabled;
+    if (armed && (!ac->max_count || STAT_LOAD(ac->stats.hits) < ac->max_count))
+        __atomic_fetch_or(&active_anchors, bit, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_and(&active_anchors, ~bit, __ATOMIC_RELAXED);
+}
+
+static void discard_frames(AnchorConfig *ac)
+{
+    if (!ac || !ac->frames) return;
+    g_hash_table_remove_all(ac->frames);
+    __atomic_store_n(&ac->pending, 0, __ATOMIC_RELAXED);
+    refresh_active(ac);
+}
+
+static bool value_changed(AnchorConfig *ac, GuestContext *ctx)
+{
+    if (!eval_expr(ac->onchange, ctx, &ctx->current)) {
+        STAT_ADD(ac->stats.change_errors, 1);
+        return false;
+    }
+    ChangeSample *sample = g_hash_table_lookup(ac->last_values, &ctx->key);
+    if (!sample) {
+        if (g_hash_table_size(ac->last_values) >= MAX_FLOW_KEYS) {
+            GHashTableIter iter;
+            gpointer key, value, oldest = NULL;
+            gint64 age = G_MAXINT64;
+            g_hash_table_iter_init(&iter, ac->last_values);
+            while (g_hash_table_iter_next(&iter, &key, &value)) {
+                ChangeSample *s = value;
+                if (s->used < age) { oldest = key; age = s->used; }
+            }
+            if (oldest) g_hash_table_remove(ac->last_values, oldest);
+        }
+        sample = g_new0(ChangeSample, 1);
+        g_hash_table_insert(ac->last_values, g_memdup2(&ctx->key, sizeof(ctx->key)), sample);
+    } else {
+        ctx->had_sample = true;
+        ctx->before = sample->value;
+    }
+    sample->value = ctx->current;
+    sample->used = g_get_monotonic_time();
+    if (ctx->had_sample && ctx->before == ctx->current) {
+        STAT_ADD(ac->stats.unchanged, 1);
+        return false;
+    }
+    return true;
+}
+
+/* flow_mutex protects the per-thread LIFO and the first/change decision. */
+static void arm_target(AnchorConfig *ac, GuestContext *ctx, uint64_t hit)
+{
+    AnchorConfig *target = ac->target;
+    if (!target || target->blocked) return;
+    if (target->max_count && STAT_LOAD(target->stats.hits) >= target->max_count) return;
+    ctx->link_json = g_string_new(NULL);
+    GPtrArray *stack = g_hash_table_lookup(target->frames, &ctx->key);
+    if (STAT_LOAD(target->pending) >= MAX_PENDING_FRAMES) {
+        STAT_ADD(ac->stats.link_overflow, 1);
+        json_string(ctx->link_json, "link_error", "too_many_frames");
+        /* Losing the top of a stack must never bind a return to a stale caller. */
+        if (stack) {
+            __atomic_fetch_sub(&target->pending, stack->len, __ATOMIC_RELAXED);
+            g_hash_table_remove(target->frames, &ctx->key);
+            refresh_active(target);
+        }
+        return;
+    }
+    if (!stack) {
+        stack = g_ptr_array_new_with_free_func(g_free);
+        g_hash_table_insert(target->frames, g_memdup2(&ctx->key, sizeof(ctx->key)), stack);
+    }
+    guint count = ac->saves ? ac->saves->len : 0;
+    SavedFrame *frame = g_malloc0(sizeof(SavedFrame) + count * sizeof(uint64_t));
+    frame->hit = hit;
+    frame->generation = ac->generation;
+    g_string_append_printf(ctx->link_json, ",\"armed_anchor\":%d,\"link_depth\":%u,\"saved\":{",
+                           target->id, stack->len + 1);
+    for (guint i = 0; i < count; i++) {
+        const NamedValue *v = g_ptr_array_index(ac->saves, i);
+        g_string_append_printf(ctx->link_json, "%s\"%s\":", i ? "," : "", v->name);
+        if (eval_expr(v->expr, ctx, &frame->values[i])) {
+            frame->valid |= UINT64_C(1) << i;
+            g_string_append_printf(ctx->link_json, "\"0x%llx\"", (unsigned long long)frame->values[i]);
+        } else {
+            STAT_ADD(ac->stats.save_errors, 1);
+            g_string_append(ctx->link_json, "null");
+        }
+    }
+    g_string_append_c(ctx->link_json, '}');
+    g_ptr_array_add(stack, frame);
+    STAT_ADD(target->pending, 1);
+    refresh_active(target);
+}
+
 static bool select_hit(AnchorConfig *ac, unsigned int vcpu, GuestContext *ctx, uint64_t *hit)
 {
     AnchorStats *stats = &ac->stats;
     STAT_ADD(stats->candidates, 1);
-    if ((ac->after_sec > 0 && (double)(g_get_monotonic_time() - start_us) < ac->after_sec * 1e6) ||
-        (ac->user_only && !is_user_mode())) {
+    if (ac->after_sec > 0 && (double)(g_get_monotonic_time() - start_us) < ac->after_sec * 1e6) {
+        STAT_ADD(stats->time_filtered, 1);
+        STAT_ADD(stats->filtered, 1);
+        return false;
+    }
+    if (ac->user_only && !is_user_mode()) {
+        STAT_ADD(stats->privilege_filtered, 1);
         STAT_ADD(stats->filtered, 1);
         return false;
     }
     if (ac->needs_context) {
         resolve_guest_context(ctx);
-        if (!matches_name(ac->module, ctx->module) || !matches_name(ac->process, ctx->process) ||
-            (ac->use_rva && ctx->rva != ac->target_rva) ||
-            (ac->pid && ctx->pid != ac->pid) || (ac->tid && ctx->tid != ac->tid)) {
+        uint64_t *reason = NULL;
+        if (!matches_name(ac->module, ctx->module)) reason = &stats->module_filtered;
+        else if (!matches_name(ac->process, ctx->process)) reason = &stats->process_filtered;
+        else if (ac->use_rva && ctx->rva != ac->target_rva) reason = &stats->rva_filtered;
+        else if (ac->pid && ctx->pid != ac->pid) reason = &stats->pid_filtered;
+        else if (ac->tid && ctx->tid != ac->tid) reason = &stats->tid_filtered;
+        if (reason) {
+            STAT_ADD(*reason, 1);
             STAT_ADD(stats->filtered, 1);
             return false;
         }
+    }
+    if (ac->source || ac->target || ac->onchange) ctx->key = thread_key(ctx, vcpu);
+    if (ac->source) {
+        GPtrArray *stack = g_hash_table_lookup(ac->frames, &ctx->key);
+        if (!stack || !stack->len) {
+            STAT_ADD(stats->no_frame, 1);
+            return false;
+        }
+        /* Each matching return consumes one frame, including a return
+         * hidden by cond/onchange/every. Otherwise an inner call's saved
+         * arguments would leak into the outer call. */
+        ctx->input = g_ptr_array_steal_index(stack, stack->len - 1);
+        if (!stack->len) g_hash_table_remove(ac->frames, &ctx->key);
+        __atomic_fetch_sub(&ac->pending, 1, __ATOMIC_RELAXED);
+        refresh_active(ac);
     }
     if (ac->condition) {
         uint64_t matched;
@@ -1935,6 +2536,7 @@ static bool select_hit(AnchorConfig *ac, unsigned int vcpu, GuestContext *ctx, u
             return false;
         }
     }
+    if (ac->onchange && !value_changed(ac, ctx)) return false;
     STAT_ADD(stats->eligible, 1);
     if (ac->every_n > 1) {
         uint64_t attempt;
@@ -2032,7 +2634,7 @@ static void append_context(GString *json, const AnchorConfig *ac, const GuestCon
                                                 (unsigned long long)ctx->image_base);
     if (ctx->pid) g_string_append_printf(json, ",\"pid\":%llu", (unsigned long long)ctx->pid);
     if (ctx->tid) g_string_append_printf(json, ",\"tid\":%llu", (unsigned long long)ctx->tid);
-    if (ac->values) {
+    if (ac && ac->values) {
         g_string_append(json, ",\"values\":{");
         for (guint i = 0; i < ac->values->len; i++) {
             NamedValue *v = g_ptr_array_index(ac->values, i);
@@ -2046,14 +2648,327 @@ static void append_context(GString *json, const AnchorConfig *ac, const GuestCon
     }
 }
 
-static WriteJob *prepare_dump(AnchorConfig *ac, const GuestContext *ctx, GString *json,
-                              unsigned int vcpu, uint64_t hit, gint64 ts)
+static void free_range(gpointer ptr)
 {
-    WriteJob job = { .ac = ac, .cr3 = ctx->cr3, .hit = hit, .pe = ac->mode == MODE_PE,
+    WatchRange *r = ptr;
+    g_free(r->shadow);
+    g_free(r->unknown);
+    g_free(r);
+}
+
+/* Range bounds are a cheap rejection filter. Recheck the exact range
+ * under the anchor's lock before accessing any mutable state. */
+static void update_watch_bounds(AnchorConfig *ac)
+{
+    uint64_t first = UINT64_MAX, last = 0;
+    for (guint i = 0; i < ac->ranges->len; i++) {
+        const WatchRange *r = g_ptr_array_index(ac->ranges, i);
+        first = MIN(first, r->first);
+        last = MAX(last, r->last);
+    }
+    __atomic_store_n(&ac->watch_min, first, __ATOMIC_RELAXED);
+    __atomic_store_n(&ac->watch_max, last, __ATOMIC_RELAXED);
+    __atomic_store_n(&ac->watching, ac->ranges->len, __ATOMIC_RELAXED);
+    uint32_t bit = UINT32_C(1) << ac->id;
+    if (ac->ranges->len) __atomic_fetch_or(&armed_watches, bit, __ATOMIC_RELEASE);
+    else __atomic_fetch_and(&armed_watches, ~bit, __ATOMIC_RELEASE);
+}
+
+static void disarm_watches(AnchorConfig *ac)
+{
+    if (!ac->ranges) return;
+    g_ptr_array_set_size(ac->ranges, 0);
+    update_watch_bounds(ac);
+}
+
+/* A recycled linux-user vCPU index denotes a new guest thread. Drop the
+ * fallback key without disturbing TEB-based keys on migrated Windows threads. */
+static void forget_vcpu_key(AnchorConfig *ac, unsigned vcpu)
+{
+    uint64_t thread = (UINT64_C(1) << 63) | vcpu;
+    GHashTable *tables[] = { ac->last_values, ac->frames };
+    for (size_t t = 0; t < G_N_ELEMENTS(tables); t++) {
+        if (!tables[t]) continue;
+        GHashTableIter it;
+        gpointer key, value;
+        g_hash_table_iter_init(&it, tables[t]);
+        while (g_hash_table_iter_next(&it, &key, &value)) {
+            if (((FlowKey *)key)->thread != thread) continue;
+            if (tables[t] == ac->frames) {
+                GPtrArray *frames = value;
+                __atomic_fetch_sub(&ac->pending, frames->len, __ATOMIC_RELAXED);
+            }
+            g_hash_table_iter_remove(&it);
+        }
+    }
+    if (ac->source) refresh_active(ac);
+    if (!ac->watch_thread) return;
+    g_mutex_lock(&ac->watch_mutex);
+    for (guint i = ac->ranges->len; i > 0; i--) {
+        WatchRange *r = g_ptr_array_index(ac->ranges, i - 1);
+        if (r->key.thread == thread) g_ptr_array_remove_index_fast(ac->ranges, i - 1);
+    }
+    update_watch_bounds(ac);
+    g_mutex_unlock(&ac->watch_mutex);
+}
+
+/* No allocator calls in the atfork hook. The first child callback owns
+ * this cleanup before any of the child's vCPUs can use inherited state. */
+static void reset_child_state(void)
+{
+    g_mutex_lock(&flow_mutex);
+    if (g_atomic_int_get(&child_needs_reset)) {
+        for (int i = 0; i < num_anchors; i++) {
+            AnchorConfig *ac = &anchors[i];
+            discard_frames(ac);
+            if (ac->last_values) g_hash_table_remove_all(ac->last_values);
+            disarm_watches(ac);
+        }
+        for (guint i = 0; trace_rings && i < trace_rings->len; i++) {
+            TraceRing *ring = g_ptr_array_index(trace_rings, i);
+            for (int j = 0; j < num_anchors; j++)
+                g_queue_clear_full(&ring->requests[j], free_trace_request);
+            ring->pending = 0;
+            close_trace(ring, NULL);
+        }
+        g_atomic_int_set(&child_needs_reset, 0);
+    }
+    g_mutex_unlock(&flow_mutex);
+}
+
+static void vcpu_exit_cb(unsigned vcpu, void *unused)
+{
+    (void)unused;
+    if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
+    if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
+    if (trace_slots) {
+        TraceRing **slot = qemu_plugin_scoreboard_find(trace_slots, vcpu);
+        if (*slot) {
+            close_trace(*slot, "vcpu_exit");
+            g_mutex_lock(&trace_mutex);
+            g_ptr_array_remove_fast(trace_rings, *slot);
+            *slot = NULL;
+            g_mutex_unlock(&trace_mutex);
+        }
+    }
+    if (thread_state) {
+        g_mutex_lock(&flow_mutex);
+        for (int i = 0; i < num_anchors; i++) {
+            AnchorConfig *ac = &anchors[i];
+            forget_vcpu_key(ac, vcpu);
+            if (ac->vcpu_attempt) {
+                VcpuAttempts *cpu = qemu_plugin_scoreboard_find(ac->vcpu_attempt, vcpu);
+                *cpu = (VcpuAttempts){ 0 };
+            }
+        }
+        g_mutex_unlock(&flow_mutex);
+    }
+    if (control_fd >= 0) g_rw_lock_reader_unlock(&control_gate);
+}
+
+static FlowKey watch_key(const AnchorConfig *ac, const GuestContext *ctx, unsigned vcpu)
+{
+    FlowKey key = thread_key(ctx, vcpu);
+    if (!ac->watch_thread) key.thread = 0;
+    return key;
+}
+
+/* A hole anywhere in the requested interval must not invalidate readable
+ * bytes elsewhere. Unknown bytes become known on their first observed access. */
+static void read_watch_shadow(WatchRange *range, size_t len)
+{
+    Capture c = { 0 };
+    bool any = capture_guest_memory(range->first, len, HOLES_ZERO, &c);
+    range->shadow = c.data ? c.data : g_try_malloc(len);
+    if (range->shadow && (!any || c.unreadable)) {
+        range->unknown = g_try_malloc((len + 7) / 8);
+        if (!range->unknown) {
+            g_clear_pointer(&range->shadow, g_free);
+        } else if (!any) {
+            memset(range->unknown, 0xff, (len + 7) / 8);
+        } else {
+            memset(range->unknown, 0, (len + 7) / 8);
+            for (size_t pos = 0; pos < len; ) {
+                size_t page = (pos + c.first_offset) / PAGE_SIZE_FALLBACK;
+                size_t end = MIN(len, (page + 1) * PAGE_SIZE_FALLBACK - c.first_offset);
+                if (c.unreadable[page / 8] & (1U << (page % 8))) {
+                    for (size_t i = pos; i < end; i++)
+                        range->unknown[i / 8] |= (uint8_t)(1U << (i % 8));
+                }
+                pos = end;
+            }
+        }
+    }
+    g_free(c.unreadable);
+}
+
+static void arm_watch(AnchorConfig *ac, const GuestContext *ctx, unsigned vcpu,
+                      uint64_t hit, GString *json)
+{
+    uint64_t va = 0, len = 0;
+    bool valid = eval_expr(ac->watch, ctx, &va) && eval_expr(ac->watchlen, ctx, &len) &&
+                 len && va <= UINT64_MAX - (len - 1);
+    FlowKey key = watch_key(ac, ctx, vcpu);
+    g_mutex_lock(&ac->watch_mutex);
+    for (guint i = 0; i < ac->ranges->len; i++) {
+        WatchRange *r = g_ptr_array_index(ac->ranges, i);
+        if (!flow_equal(&r->key, &key)) continue;
+        g_ptr_array_remove_index_fast(ac->ranges, i);
+        break;
+    }
+    if (!valid) {
+        update_watch_bounds(ac);
+        g_mutex_unlock(&ac->watch_mutex);
+        STAT_ADD(ac->stats.watch_errors, 1);
+        json_string(json, "watch_error", "invalid_range");
+        return;
+    }
+    if (ac->ranges->len >= MAX_WATCH_RANGES) {
+        g_mutex_unlock(&ac->watch_mutex);
+        STAT_ADD(ac->stats.watch_errors, 1);
+        json_string(json, "watch_error", "too_many_ranges");
+        return;
+    }
+    WatchRange *r = g_new0(WatchRange, 1);
+    *r = (WatchRange){ .key = key, .first = va, .last = va + (len - 1), .hit = hit };
+    /* The old value is the last one observed, never inferred from a
+     * post-store read. Missing or large ranges still get all new values. */
+    if (len <= ac->watch_shadow && (ac->watchmode & QEMU_PLUGIN_MEM_W))
+        read_watch_shadow(r, (size_t)len);
+    g_string_append_printf(json, ",\"watch_shadow\":%s", r->shadow ? "true" : "false");
+    g_ptr_array_add(ac->ranges, r);
+    update_watch_bounds(ac);
+    g_mutex_unlock(&ac->watch_mutex);
+    g_string_append_printf(json, ",\"watch_va\":\"0x%llx\",\"watch_len\":%llu",
+                           (unsigned long long)va, (unsigned long long)len);
+    json_string(json, "watch_mode", ac->watchmode == QEMU_PLUGIN_MEM_R ? "read" :
+                ac->watchmode == QEMU_PLUGIN_MEM_W ? "write" : "rw");
+}
+
+static void append_hex(GString *json, const char *key, const uint8_t *bytes, size_t size)
+{
+    g_string_append_printf(json, ",\"%s\":\"", key);
+    for (size_t i = 0; i < size; i++) g_string_append_printf(json, "%02x", bytes[i]);
+    g_string_append_c(json, '"');
+}
+
+static bool memory_bytes(qemu_plugin_meminfo_t info, uint8_t bytes[16], unsigned size)
+{
+    qemu_plugin_mem_value value = qemu_plugin_mem_get_value(info);
+    uint64_t low, high = 0;
+    switch (value.type) {
+    case QEMU_PLUGIN_MEM_VALUE_U8: low = value.data.u8; break;
+    case QEMU_PLUGIN_MEM_VALUE_U16: low = value.data.u16; break;
+    case QEMU_PLUGIN_MEM_VALUE_U32: low = value.data.u32; break;
+    case QEMU_PLUGIN_MEM_VALUE_U64: low = value.data.u64; break;
+    case QEMU_PLUGIN_MEM_VALUE_U128: low = value.data.u128.low; high = value.data.u128.high; break;
+    default: return false;
+    }
+    bool be = qemu_plugin_mem_is_big_endian(info);
+    for (unsigned i = 0; i < size; i++) {
+        uint64_t word = i < 8 ? low : high;
+        bytes[be ? size - i - 1 : i] = (uint8_t)(word >> (8 * (i % 8)));
+    }
+    return true;
+}
+
+static void observe_range(AnchorConfig *ac, const GuestContext *ctx, unsigned vcpu, uint64_t addr,
+                          uint64_t end, unsigned size, bool store, const uint8_t *bytes)
+{
+    FlowKey key = watch_key(ac, ctx, vcpu);
+    g_mutex_lock(&ac->watch_mutex);
+    for (guint i = 0; i < ac->ranges->len; i++) {
+        WatchRange *r = g_ptr_array_index(ac->ranges, i);
+        if (end < r->first || addr > r->last || !flow_equal(&key, &r->key)) continue;
+        uint64_t first = MAX(addr, r->first);
+        size_t count = (size_t)(MIN(end, r->last) - first + 1);
+        uint64_t off = first - r->first;
+        const uint8_t *data = bytes + (first - addr);
+        GString *json = g_string_new(NULL);
+        g_string_append_printf(json, "{\"event\":\"memory_access\",\"schema_version\":2,"
+                "\"ts\":%lld,\"anchor\":%d,\"hit\":%llu,\"generation\":%llu,\"vcpu\":%u,"
+                "\"watch_event\":%llu,\"access\":\"%s\",\"rip\":\"0x%llx\",\"cr3\":\"0x%llx\","
+                "\"watch_va\":\"0x%llx\",\"access_va\":\"0x%llx\",\"access_size\":%u,"
+                "\"offset\":%llu,\"size\":%zu", (long long)g_get_real_time(), ac->id,
+                (unsigned long long)r->hit, (unsigned long long)ac->generation, vcpu,
+                (unsigned long long)++r->events, store ? "write" : "read",
+                (unsigned long long)ctx->rip, (unsigned long long)ctx->cr3,
+                (unsigned long long)r->first, (unsigned long long)addr, size,
+                (unsigned long long)off, count);
+        if (!system_emulation) g_string_append_printf(json, ",\"host_pid\":%d", (int)host_pid);
+        if (ac->name) json_string(json, "name", ac->name);
+        append_context(json, NULL, ctx);
+        if (r->shadow) {
+            bool known = true;
+            if (r->unknown) {
+                for (uint64_t j = off; j < off + count; j++) {
+                    uint8_t bit = (uint8_t)(1U << (j % 8));
+                    if (r->unknown[j / 8] & bit) known = false;
+                    r->unknown[j / 8] &= (uint8_t)~bit;
+                }
+            }
+            if (store && known) append_hex(json, "previous_hex", r->shadow + off, count);
+            memcpy(r->shadow + off, data, count);
+        }
+        append_hex(json, "value_hex", data, count);
+        g_string_append_c(json, '}');
+        STAT_ADD(ac->stats.watch_events, 1);
+        if (ac->watch_count && r->events >= ac->watch_count) {
+            g_ptr_array_remove_index_fast(ac->ranges, i);
+            update_watch_bounds(ac);
+        }
+        log_json_line(json->str);
+        g_string_free(json, TRUE);
+        break;
+    }
+    g_mutex_unlock(&ac->watch_mutex);
+}
+
+static void memory_access(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t addr, void *pc)
+{
+    if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
+    uint32_t mask = __atomic_load_n(&armed_watches, __ATOMIC_ACQUIRE);
+    if (!mask) return;
+    unsigned shift = qemu_plugin_mem_size_shift(info);
+    if (shift > 4) return;
+    unsigned size = 1U << shift;
+    uint64_t end = addr > UINT64_MAX - (size - 1) ? UINT64_MAX : addr + (size - 1);
+    bool store = qemu_plugin_mem_is_store(info);
+    unsigned type = store ? QEMU_PLUGIN_MEM_W : QEMU_PLUGIN_MEM_R;
+    g_auto(GuestContext) ctx = { .rip = (uintptr_t)pc };
+    bool resolved = false;
+    uint8_t bytes[16] = { 0 };
+    while (mask) {
+        unsigned id = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1;
+        AnchorConfig *ac = &anchors[id];
+        if (!(ac->watchmode & type) || addr > STAT_LOAD(ac->watch_max) ||
+            end < STAT_LOAD(ac->watch_min)) continue;
+        if (!resolved) {
+            if (!memory_bytes(info, bytes, size)) return;
+            resolve_guest_context(&ctx);
+            resolved = true;
+        }
+        if (ac->user_only && !is_user_mode()) continue;
+        if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
+        observe_range(ac, &ctx, vcpu, addr, end, size, store, bytes);
+        if (control_fd >= 0) g_rw_lock_reader_unlock(&control_gate);
+    }
+}
+
+static WriteJob *capture_stream(AnchorConfig *ac, DumpStream *stream, const GuestContext *ctx,
+                                GString *json, unsigned int vcpu, uint64_t hit, gint64 ts)
+{
+    WriteJob job = { .ac = ac, .cr3 = ctx->cr3, .hit = hit, .stream = stream, .pe = stream->pe,
                      .notify = ac->pause_on_hit, .json = json };
     const char *error = NULL;
     uint64_t len = 0;
-    if (!eval_expr(ac->dumpva, ctx, &job.va)) {
+    if (!stream->address) {
+        WriteJob *empty = g_new(WriteJob, 1);
+        *empty = job;
+        return empty;
+    }
+    if (!eval_expr(stream->address, ctx, &job.va)) {
         error = "failed_eval_dumpva";
     } else {
         g_string_append_printf(json, ",\"dump_va\":\"0x%llx\"", (unsigned long long)job.va);
@@ -2062,7 +2977,7 @@ static WriteJob *prepare_dump(AnchorConfig *ac, const GuestContext *ctx, GString
             if (inspect_pe_header(job.va, &size, &job.magic, &job.machine,
                                   &job.sections, &job.subsystem)) len = size;
             else error = "invalid_pe_header";
-        } else if (!eval_expr(ac->dumplen, ctx, &len)) {
+        } else if (!eval_expr(stream->length, ctx, &len)) {
             error = "failed_eval_dumplen";
         } else if (!len || len > MAX_PE_IMAGE_SIZE) {
             error = "invalid_dumplen";
@@ -2074,34 +2989,78 @@ static WriteJob *prepare_dump(AnchorConfig *ac, const GuestContext *ctx, GString
         if (!capture_guest_memory(job.va, job.req_len, ac->holes, &job.capture))
             error = "read_memory_failed";
     }
+    if (ac->page_map || job.capture.unreadable) append_page_map(json, &job.capture);
     if (error) {
         STAT_ADD(ac->stats.read_errors, 1);
         json_string(json, "dump_error", error);
         g_string_append(json, ",\"captured_len\":0,\"read_len\":0,\"dumped_len\":0,"
                               "\"stored_len\":0,\"stored\":false");
-        return NULL;
+    } else {
+        STAT_ADD(ac->stats.bytes_read, job.capture.read_len);
+        if (job.capture.read_len < len) STAT_ADD(ac->stats.partial_reads, 1);
+        char suffix[32] = "";
+        if (fork_child) g_snprintf(suffix, sizeof(suffix), "-p%d", (int)host_pid);
+        job.filepath = g_strdup_printf("%s/anchor%d-%04llu-vcpu%u-0x%llx-%lld%s%s%s.bin",
+                dump_dir ? dump_dir : ".", ac->id, (unsigned long long)hit,
+                vcpu, (unsigned long long)job.va, (long long)ts, suffix,
+                stream->name ? "-" : "", stream->name ? stream->name : "");
+        job.total_bytes = job.capture.len;
     }
-    STAT_ADD(ac->stats.bytes_read, job.capture.read_len);
-    if (job.capture.read_len < len) STAT_ADD(ac->stats.partial_reads, 1);
-    /* A linux-user child inherits both the hit counter and vCPU number.
-     * Its first capture can have the same timestamp as the parent's. */
-    char suffix[32] = "";
-    if (fork_child) g_snprintf(suffix, sizeof(suffix), "-p%d", (int)host_pid);
-    job.filepath = g_strdup_printf("%s/anchor%d-%04llu-vcpu%u-0x%llx-%lld%s.bin",
-                                   dump_dir ? dump_dir : ".", ac->id, (unsigned long long)hit,
-                                   vcpu, (unsigned long long)job.va, (long long)ts, suffix);
     WriteJob *result = g_new(WriteJob, 1);
     *result = job;
     return result;
 }
 
+static WriteJob *prepare_dump(AnchorConfig *ac, const GuestContext *ctx, GString *json,
+                              unsigned int vcpu, uint64_t hit, gint64 ts)
+{
+    WriteJob *root = capture_stream(ac, &ac->primary, ctx, json, vcpu, hit, ts);
+    WriteJob *tail = root;
+    for (guint i = 0; ac->dumps && i < ac->dumps->len; i++) {
+        DumpStream *d = g_ptr_array_index(ac->dumps, i);
+        GString *part = g_string_new(NULL);
+        g_string_append_printf(part, "\"%s\":{\"name\":\"%s\"", d->name, d->name);
+        tail->next = capture_stream(ac, d, ctx, part, vcpu, hit, ts);
+        tail = tail->next;
+        root->total_bytes += tail->total_bytes;
+    }
+    return root;
+}
+
 static void unlink_control_socket(void);
+
+static bool match_masked(const uint8_t buf[], const uint8_t sig[], const uint8_t mask[], size_t len);
+
+/* A prefix at a TB boundary is only a candidate. Check the bytes in the
+ * executing address space, including the prefix, before counting a visit. */
+static bool verify_boundary(AnchorConfig *ac, uint64_t pc)
+{
+    STAT_ADD(ac->stats.boundary_checks, 1);
+    GByteArray *buf = get_scratch_buffer();
+    if (pc > UINT64_MAX - (ac->sig_len - 1) ||
+        !qemu_plugin_read_memory_vaddr(pc, buf, ac->sig_len) || buf->len < ac->sig_len) {
+        STAT_ADD(ac->stats.boundary_unreadable, 1);
+        return false;
+    }
+    if (!match_masked(buf->data, ac->sig, ac->mask, ac->sig_len)) {
+        STAT_ADD(ac->stats.boundary_mismatch, 1);
+        return false;
+    }
+    return true;
+}
 
 static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned int vcpu)
 {
+    if (cs->verify_sig && !verify_boundary(ac, cs->insn_vaddr)) return;
     g_auto(GuestContext) ctx = { .rip = cs->insn_vaddr };
     uint64_t hit;
-    if (!select_hit(ac, vcpu, &ctx, &hit)) return;
+    bool flow = ac->source || ac->target || ac->onchange;
+    if (flow) g_mutex_lock(&flow_mutex);
+    bool accepted = select_hit(ac, vcpu, &ctx, &hit);
+    if (accepted && ac->source && hit == ac->max_count) discard_frames(ac);
+    if (accepted && ac->target) arm_target(ac, &ctx, hit);
+    if (flow) g_mutex_unlock(&flow_mutex);
+    if (!accepted) return;
     gint64 ts = g_get_real_time();
     if (!ac->needs_context) resolve_guest_context(&ctx);
     uint64_t rsp = 0;
@@ -2120,12 +3079,26 @@ static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned in
                                              (unsigned long long)ac->generation);
     if (cs->disas) json_string(json, "disas", cs->disas);
     if (cs->symbol) json_string(json, "symbol", cs->symbol);
+    if (ctx.link_json) g_string_append(json, ctx.link_json->str);
+    if (ctx.input) {
+        g_string_append_printf(json, ",\"linked_anchor\":%d,\"linked_hit\":%llu,\"linked_generation\":%llu",
+                               ac->source->id, (unsigned long long)ctx.input->hit,
+                               (unsigned long long)ctx.input->generation);
+    }
+    if (ac->onchange) {
+        g_string_append_printf(json, ",\"onchange\":\"0x%llx\"", (unsigned long long)ctx.current);
+        if (ctx.had_sample)
+            g_string_append_printf(json, ",\"previous_value\":\"0x%llx\"", (unsigned long long)ctx.before);
+    }
     append_context(json, ac, &ctx);
+    if (ac->watch) arm_watch(ac, &ctx, vcpu, hit, json);
     if (ac->pause_on_hit) g_string_append(json, ",\"pause_requested\":true");
     append_registers(json, ac, ctx.rip);
     if (ac->stack_bytes) append_stack(json, rsp, ac->stack_bytes);
+    if (ac->callstack) append_callstack(json, &ctx, rsp, ac->callstack);
+    if (ac->history || ac->history_after) capture_history(json, ac, &ctx, vcpu, hit);
 
-    WriteJob *job = ac->dumpva ? prepare_dump(ac, &ctx, json, vcpu, hit, ts) : NULL;
+    WriteJob *job = (ac->dumpva || ac->dumps) ? prepare_dump(ac, &ctx, json, vcpu, hit, ts) : NULL;
     bool sync = ac->pause_on_hit || ac->exit_on_hit;
     if (job) {
         job->json = g_steal_pointer(&json);
@@ -2137,8 +3110,10 @@ static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned in
         if (ac->pause_on_hit) notify_external_orchestrator(json->str);
     }
     if (ac->exit_on_hit) {
+        if (trace_slots) close_trace(get_ring(vcpu), "exit_on_hit");
         g_mutex_lock(&log_mutex);
         if (log_fd >= 0) fsync(log_fd);
+        if (report_fd >= 0) fsync(report_fd);
         g_mutex_unlock(&log_mutex);
         unlink_control_socket();
         _exit(0);
@@ -2147,6 +3122,7 @@ static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned in
 
 static void on_anchor_exec(unsigned int vcpu_index, void *udata)
 {
+    if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     const CallsiteData *cs = udata;
     uint32_t bit = UINT32_C(1) << cs->anchor_id;
     if (!(STAT_LOAD(active_anchors) & bit)) return;
@@ -2177,7 +3153,7 @@ static bool match_masked(
     const uint8_t mask[],
     size_t len)
 {
-    for (size_t i = 1; i < len; i++) {
+    for (size_t i = 0; i < len; i++) {
         if ((buf[i] & mask[i]) != sig[i]) {
             return false;
         }
@@ -2195,7 +3171,8 @@ static gboolean same_callsite(gconstpointer first, gconstpointer second)
 {
     const CallsiteData *left = first, *right = second;
     return left->anchor_id == right->anchor_id && left->insn_vaddr == right->insn_vaddr &&
-           left->tb_vaddr == right->tb_vaddr && left->size == right->size &&
+           left->tb_vaddr == right->tb_vaddr && left->verify_sig == right->verify_sig &&
+           left->size == right->size &&
            memcmp(left->bytes, right->bytes, left->size) == 0;
 }
 
@@ -2222,12 +3199,13 @@ static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, ui
              * the complete RVA in the execution callback, before sampling. */
             if ((addr & (PAGE_SIZE_FALLBACK - 1)) !=
                 (anchor->target_rva & (PAGE_SIZE_FALLBACK - 1))) continue;
-        } else if (available < anchor->sig_len ||
-                   !match_masked(bytes, anchor->sig, anchor->mask, anchor->sig_len)) {
+        } else if (!available || (available < anchor->sig_len && !anchor->cross_tb) ||
+                   !match_masked(bytes, anchor->sig, anchor->mask, MIN(available, anchor->sig_len))) {
             continue;
         }
 
         CallsiteData key = { .anchor_id = index, .insn_vaddr = addr, .tb_vaddr = tb_addr };
+        key.verify_sig = anchor->use_sig && available < anchor->sig_len;
         key.size = qemu_plugin_insn_data(insn, key.bytes, sizeof(key.bytes));
         g_mutex_lock(&callsite_mutex);
         CallsiteData *site = g_hash_table_lookup(callsite_pool, &key);
@@ -2283,10 +3261,22 @@ static void vcpu_tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
     (void)userdata;
     /* With live controls a disabled anchor may be rearmed while this TB
      * is already cached, so it must retain its execution callback. */
-    uint32_t active = control_fd >= 0 ? configured_anchors : STAT_LOAD(active_anchors);
-    if (!active) return;
-    size_t count = qemu_plugin_tb_n_insns(tb);
+    uint32_t active = control_fd >= 0 ? configured_anchors : (STAT_LOAD(active_anchors) | linked_targets);
+    if (!active && !trace_size && !watch_types) return;
     uint64_t tb_addr = qemu_plugin_tb_vaddr(tb);
+    if (trace_size)
+        qemu_plugin_register_vcpu_tb_exec_cb(tb, record_tb,
+            system_emulation ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, (void *)(uintptr_t)tb_addr);
+    size_t count = qemu_plugin_tb_n_insns(tb);
+    if (watch_types) {
+        /* Install on cached code too, even if the range is not armed yet. */
+        for (size_t i = 0; i < count; i++) {
+            struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+            qemu_plugin_register_vcpu_mem_cb(insn, memory_access, QEMU_PLUGIN_CB_R_REGS,
+                (enum qemu_plugin_mem_rw)watch_types, (void *)(uintptr_t)qemu_plugin_insn_vaddr(insn));
+        }
+    }
+    if (!active) return;
     if (active & signature_anchors) {
         scan_signatures(tb, count, tb_addr, active);
         return;
@@ -2302,9 +3292,22 @@ static void vcpu_tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
 
 static void index_anchor(AnchorConfig *anchor)
 {
+    if (anchor->source || anchor->onchange || anchor->watch_thread || anchor->every_per_vcpu)
+        thread_state = true;
     uint32_t bit = UINT32_C(1) << anchor->id;
+    if (anchor->history || anchor->history_after)
+        trace_size = MAX(trace_size, MAX(anchor->history, anchor->history_after) + 1);
+    if (anchor->watch) {
+        if (!anchor->watchmode) anchor->watchmode = QEMU_PLUGIN_MEM_W;
+        watch_types |= anchor->watchmode;
+        anchor->ranges = g_ptr_array_new_with_free_func(free_range);
+    }
     configured_anchors |= bit;
-    if (anchor->enabled) active_anchors |= bit;
+    if (anchor->enabled && !anchor->source) active_anchors |= bit;
+    if (anchor->source) anchor->frames = g_hash_table_new_full(flow_hash, flow_equal, g_free,
+                                                              (GDestroyNotify)g_ptr_array_unref);
+    if (anchor->onchange) anchor->last_values = g_hash_table_new_full(flow_hash, flow_equal,
+                                                                      g_free, g_free);
     if (anchor->use_va || anchor->use_rva) {
         uint64_t address = anchor->use_rva ? anchor->target_rva : anchor->target_va;
         by_address[address & 255] |= bit;
@@ -2321,6 +3324,34 @@ static void index_anchor(AnchorConfig *anchor)
     if (anchor->every_per_vcpu && anchor->every_n > 1) {
         anchor->vcpu_attempt = qemu_plugin_scoreboard_new(sizeof(VcpuAttempts));
     }
+}
+
+static const char *explain_anchor(const AnchorConfig *ac)
+{
+    const AnchorStats *s = &ac->stats;
+    if (ac->source ? ac->blocked : !ac->enabled) return "disabled";
+    if (STAT_LOAD(ac->watching)) return "watch_armed";
+    if (STAT_LOAD(s->watch_errors)) return "watch_error";
+    if (STAT_LOAD(s->write_errors)) return "write_failed";
+    if (STAT_LOAD(s->read_errors)) return "read_failed";
+    if (ac->max_count && STAT_LOAD(s->hits) >= ac->max_count) return "count_exhausted";
+    if (ac->source && !STAT_LOAD(ac->pending)) return "waiting_for_source";
+    if (STAT_LOAD(s->change_errors)) return "onchange_unreadable";
+    if (STAT_LOAD(s->no_frame) && !STAT_LOAD(s->hits)) return "different_thread";
+    if (STAT_LOAD(s->hits)) return "active";
+    if (STAT_LOAD(s->sampled_out)) return "sampled_out";
+    if (STAT_LOAD(s->cond_eval_errors)) return "condition_unreadable";
+    if (STAT_LOAD(s->cond_rejected)) return "condition_false";
+    if (STAT_LOAD(s->tid_filtered)) return "tid_mismatch";
+    if (STAT_LOAD(s->pid_filtered)) return "pid_mismatch";
+    if (STAT_LOAD(s->rva_filtered)) return "rva_mismatch";
+    if (STAT_LOAD(s->process_filtered)) return "process_mismatch";
+    if (STAT_LOAD(s->module_filtered)) return "module_mismatch";
+    if (STAT_LOAD(s->privilege_filtered)) return "not_user_mode";
+    if (STAT_LOAD(s->time_filtered)) return "before_after";
+    if (STAT_LOAD(s->boundary_unreadable)) return "signature_unreadable";
+    if (STAT_LOAD(s->boundary_mismatch)) return "signature_mismatch";
+    return "no_execution_match";
 }
 
 static void append_statistics(GString *json, uint32_t mask)
@@ -2343,9 +3374,31 @@ static void append_statistics(GString *json, uint32_t mask)
                                STAT_LOAD(active_anchors) & bit ? "true" : "false",
                                (unsigned long long)ac->generation);
         if (ac->name) json_string(json, "name", ac->name);
+        json_string(json, "reason", explain_anchor(ac));
 #define EMIT_STAT(field) g_string_append_printf(json, ",\"" #field "\":%llu", \
                                                 (unsigned long long)STAT_LOAD(ac->stats.field))
         EMIT_STAT(candidates);
+        EMIT_STAT(boundary_checks);
+        EMIT_STAT(boundary_mismatch);
+        EMIT_STAT(boundary_unreadable);
+        EMIT_STAT(time_filtered);
+        EMIT_STAT(privilege_filtered);
+        EMIT_STAT(module_filtered);
+        EMIT_STAT(process_filtered);
+        EMIT_STAT(rva_filtered);
+        EMIT_STAT(pid_filtered);
+        EMIT_STAT(tid_filtered);
+        EMIT_STAT(unchanged);
+        EMIT_STAT(change_errors);
+        EMIT_STAT(no_frame);
+        EMIT_STAT(save_errors);
+        EMIT_STAT(link_overflow);
+        EMIT_STAT(watch_events);
+        EMIT_STAT(watch_errors);
+        if (ac->watch) g_string_append_printf(json, ",\"watching\":%llu",
+                                              (unsigned long long)STAT_LOAD(ac->watching));
+        if (ac->source) g_string_append_printf(json, ",\"pending\":%llu",
+                                                (unsigned long long)STAT_LOAD(ac->pending));
         EMIT_STAT(filtered);
         EMIT_STAT(cond_rejected);
         EMIT_STAT(cond_eval_errors);
@@ -2391,10 +3444,12 @@ static char *run_control_command(char *line)
         *target++ = '\0';
         target = g_strstrip(target);
     }
-    bool stats = !strcmp(command, "stats");
+    bool why = !strcmp(command, "why");
+    bool stats = why || !strcmp(command, "stats");
     bool reset = !strcmp(command, "reset");
+    bool unwatch = !strcmp(command, "unwatch");
     bool enable = !strcmp(command, "enable");
-    if (!stats && !reset && !enable && strcmp(command, "disable"))
+    if (!stats && !reset && !enable && !unwatch && strcmp(command, "disable"))
         return g_strdup("{\"ok\":false,\"error\":\"unknown_command\"}\n");
     if (!stats && !target)
         return g_strdup("{\"ok\":false,\"error\":\"missing_anchor\"}\n");
@@ -2402,6 +3457,7 @@ static char *run_control_command(char *line)
     if (!mask) return g_strdup("{\"ok\":false,\"error\":\"unknown_anchor\"}\n");
 
     GString *json = g_string_new("{\"ok\":true,\"schema_version\":2");
+    if (why) json_string(json, "command", "why");
     if (!stats) {
         g_rw_lock_writer_lock(&control_gate);
         if (reset) flush_writer_queue();
@@ -2409,19 +3465,30 @@ static char *run_control_command(char *line)
             uint32_t bit = UINT32_C(1) << i;
             if (!(mask & bit)) continue;
             AnchorConfig *ac = &anchors[i];
+            if (unwatch || reset || !enable) disarm_watches(ac);
+            if (unwatch) continue;
             if (reset) {
+                if (trace_rings) {
+                    for (guint n = 0; n < trace_rings->len; n++) {
+                        TraceRing *ring = g_ptr_array_index(trace_rings, n);
+                        ring->floor[i] = ring->seq;
+                    }
+                }
                 ac->generation++;
                 ac->stats = (AnchorStats){ 0 };
                 ac->match_attempt = 0;
-                if (ac->seen) g_hash_table_remove_all(ac->seen);
-                clear_snapshot(&ac->prev);
+                if (ac->last_values) g_hash_table_remove_all(ac->last_values);
+                discard_frames(ac);
+                discard_frames(ac->target);
+                reset_stream(&ac->primary);
+                for (guint j = 0; ac->dumps && j < ac->dumps->len; j++)
+                    reset_stream(g_ptr_array_index(ac->dumps, j));
             } else {
                 ac->enabled = enable;
+                ac->blocked = !enable;
+                if (!enable) discard_frames(ac);
             }
-            if (ac->enabled && (!ac->max_count || STAT_LOAD(ac->stats.hits) < ac->max_count))
-                __atomic_fetch_or(&active_anchors, bit, __ATOMIC_RELAXED);
-            else
-                __atomic_fetch_and(&active_anchors, ~bit, __ATOMIC_RELAXED);
+            refresh_active(ac);
         }
     }
     append_statistics(json, mask);
@@ -2522,6 +3589,7 @@ static void after_user_fork_child(void)
 {
     host_pid = getpid();
     fork_child = true;
+    g_atomic_int_set(&child_needs_reset, 1);
     if (control_fd >= 0) close(control_fd);
     control_fd = -1;
     control_thread = NULL;
@@ -2534,12 +3602,21 @@ static void free_config(void)
     for (int index = 0; index < num_anchors; index++) {
         AnchorConfig *anchor = &anchors[index];
         g_free(anchor->name);
+        g_free(anchor->enable_name);
+        free_expr(anchor->onchange);
+        free_expr(anchor->watch);
+        free_expr(anchor->watchlen);
+        g_clear_pointer(&anchor->ranges, g_ptr_array_unref);
+        g_mutex_clear(&anchor->watch_mutex);
+        g_clear_pointer(&anchor->saves, g_ptr_array_unref);
+        g_clear_pointer(&anchor->last_values, g_hash_table_destroy);
+        g_clear_pointer(&anchor->frames, g_hash_table_destroy);
         g_free(anchor->module);
         g_free(anchor->process);
         g_strfreev(anchor->selected_regs);
         g_clear_pointer(&anchor->values, g_ptr_array_unref);
-        g_clear_pointer(&anchor->seen, g_hash_table_destroy);
-        clear_snapshot(&anchor->prev);
+        clear_stream(&anchor->primary);
+        g_clear_pointer(&anchor->dumps, g_ptr_array_unref);
         g_mutex_clear(&anchor->diff_mutex);
         g_free(anchor->dumpva_expr);
         g_free(anchor->dumplen_expr);
@@ -2551,12 +3628,23 @@ static void free_config(void)
     num_anchors = 0;
     g_clear_pointer(&dump_dir, g_free);
     g_clear_pointer(&log_path, g_free);
+    g_clear_pointer(&report_path, g_free);
+    if (report_remaining) {
+        munmap(report_remaining, sizeof(*report_remaining));
+        report_remaining = NULL;
+    }
+    if (report_fd >= 0) {
+        if (fsync(report_fd)) fprintf(stderr, "[anchor] Cannot sync report: %s\n", g_strerror(errno));
+        close(report_fd);
+        report_fd = -1;
+    }
     g_clear_pointer(&notify_sock_path, g_free);
     g_clear_pointer(&control_path, g_free);
 }
 
 static void plugin_atexit_cb(void *userdata)
 {
+    if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     (void)userdata;
 
     stop_control();
@@ -2570,6 +3658,14 @@ static void plugin_atexit_cb(void *userdata)
         g_thread_join(writer_thread);
         writer_thread = NULL;
         g_atomic_int_set(&writer_running, 0);
+    }
+
+    if (trace_rings) {
+        for (guint i = 0; i < trace_rings->len; i++)
+            close_trace(g_ptr_array_index(trace_rings, i), "plugin_exit");
+        g_clear_pointer(&trace_rings, g_ptr_array_unref);
+        qemu_plugin_scoreboard_free(trace_slots);
+        trace_slots = NULL;
     }
 
     g_autoptr(GString) exit_json = g_string_new("{\"event\":\"plugin_exit\",\"schema_version\":2,"
@@ -2680,7 +3776,10 @@ static AnchorConfig *alloc_new_anchor(void)
     memset(ac, 0, sizeof(*ac));
     ac->id        = num_anchors++;
     ac->enabled   = true;
+    ac->cross_tb  = true;
+    ac->watch_shadow = DEFAULT_WATCH_SHADOW;
     g_mutex_init(&ac->diff_mutex);
+    g_mutex_init(&ac->watch_mutex);
     ac->dump_regs = true;
     ac->max_count = 1;
     ac->every_n   = 1;
@@ -2775,7 +3874,8 @@ static const struct { const char *key; uint64_t *value; } offsets[] = {
 static bool global_key(const char *key)
 {
     static const char *const other[] = {
-        "out", "dumpdir", "sock", "control", "guest_bits", "peb_ttl", "queue_bytes",
+        "out", "dumpdir", "sock", "control", "report", "report_bytes",
+        "guest_bits", "peb_ttl", "queue_bytes",
         "history_bytes", "write_retries", "retry_ms", "zstd_level", NULL
     };
     for (size_t i = 0; i < G_N_ELEMENTS(global_flags); i++)
@@ -2842,6 +3942,8 @@ static bool parse_global(const char *key, const char *val)
     }
     if (!strcmp(key, "dumpdir")) replace_string(&dump_dir, val);
     else if (!strcmp(key, "out")) replace_string(&log_path, val);
+    else if (!strcmp(key, "report")) replace_string(&report_path, val);
+    else if (!strcmp(key, "report_bytes")) return parse_size(val, &report_bytes);
     else if (!strcmp(key, "sock") || !strcmp(key, "control")) {
         bool control = !strcmp(key, "control");
         if (control && !*val) return false;
@@ -2898,19 +4000,44 @@ static bool parse_register_list(AnchorConfig *ac, const char *val)
 
 static bool parse_named_value(AnchorConfig *ac, const char *key, const char *val)
 {
-    const char *name = key + strlen("value.");
+    const char *name = strchr(key, '.') + 1;
     if (!valid_identifier(name)) return false;
-    if (!ac->values) ac->values = g_ptr_array_new_with_free_func(free_named_value);
-    if (ac->values->len >= MAX_VALUES) return false;
-    for (guint i = 0; i < ac->values->len; i++) {
-        const NamedValue *existing = g_ptr_array_index(ac->values, i);
+    GPtrArray **items = g_str_has_prefix(key, "save.") ? &ac->saves : &ac->values;
+    if (!*items) *items = g_ptr_array_new_with_free_func(free_named_value);
+    if ((*items)->len >= MAX_VALUES) return false;
+    for (guint i = 0; i < (*items)->len; i++) {
+        const NamedValue *existing = g_ptr_array_index(*items, i);
         if (!strcmp(existing->name, name)) return false;
     }
     Expr *expr = NULL;
     if (!compile_expr(ac->id, key, val, &expr)) return false;
     NamedValue *v = g_new(NamedValue, 1);
     *v = (NamedValue){ g_strdup(name), expr };
-    g_ptr_array_add(ac->values, v);
+    g_ptr_array_add(*items, v);
+    return true;
+}
+
+static bool parse_named_dump(AnchorConfig *ac, const char *key, const char *val)
+{
+    const char *name = key + strlen("dump.");
+    if (!valid_identifier(name)) return false;
+    if (!ac->dumps) ac->dumps = g_ptr_array_new_with_free_func(free_stream);
+    if (ac->dumps->len >= MAX_NAMED_DUMPS) return false;
+    for (guint i = 0; i < ac->dumps->len; i++) {
+        DumpStream *existing = g_ptr_array_index(ac->dumps, i);
+        if (!strcmp(existing->name, name)) return false;
+    }
+    g_auto(GStrv) fields = g_strsplit(val, ":", 3);
+    if (!fields[0] || !fields[1] || fields[2]) return false;
+    DumpStream *d = g_new0(DumpStream, 1);
+    d->name = g_strdup(name);
+    d->pe = !strcmp(g_strstrip(fields[1]), "pe");
+    if (!compile_expr(ac->id, key, fields[0], &d->address) ||
+        (!d->pe && !compile_expr(ac->id, key, fields[1], &d->length))) {
+        free_stream(d);
+        return false;
+    }
+    g_ptr_array_add(ac->dumps, d);
     return true;
 }
 
@@ -2919,9 +4046,8 @@ static bool parse_anchor_option(AnchorConfig *ac, const char *key, const char *v
     if (!strcmp(key, "sig")) {
         if (!parse_sig_hex(val, ac->sig, ac->mask, &ac->sig_len)) return false;
         ac->use_sig = true;
-        if (ac->sig_len > 15)
-            fprintf(stderr, "[anchor] warn: anchor #%d sig is %zuB (>15B), matches only inside one TB\n",
-                    ac->id, ac->sig_len);
+    } else if (!strcmp(key, "cross_tb")) {
+        return parse_bool_opt(val, &ac->cross_tb);
     } else if (!strcmp(key, "va")) {
         ac->use_va = true;
         return parse_u64_opt(val, &ac->target_va);
@@ -2949,8 +4075,43 @@ static bool parse_anchor_option(AnchorConfig *ac, const char *key, const char *v
     else if (!strcmp(key, "dumplen")) replace_string(&ac->dumplen_expr, val);
     else if (!strcmp(key, "cond")) replace_string(&ac->cond_expr, val);
     else if (!strcmp(key, "regs")) return parse_register_list(ac, val);
-    else if (g_str_has_prefix(key, "value.")) return parse_named_value(ac, key, val);
-    else if (!strcmp(key, "stack")) {
+    else if (g_str_has_prefix(key, "value.") || g_str_has_prefix(key, "save."))
+        return parse_named_value(ac, key, val);
+    else if (!strcmp(key, "enable")) {
+        if (!valid_identifier(val) || ac->enable_name) return false;
+        ac->enable_name = g_strdup(val);
+    } else if (!strcmp(key, "onchange")) {
+        return !ac->onchange && compile_expr(ac->id, key, val, &ac->onchange);
+    } else if (g_str_has_prefix(key, "dump.")) return parse_named_dump(ac, key, val);
+    else if (!strcmp(key, "watch"))
+        return !ac->watch && compile_expr(ac->id, key, val, &ac->watch);
+    else if (!strcmp(key, "watchlen"))
+        return !ac->watchlen && compile_expr(ac->id, key, val, &ac->watchlen);
+    else if (!strcmp(key, "watch_shadow")) {
+        ac->watch_options = true;
+        return parse_size(val, &ac->watch_shadow) && ac->watch_shadow <= MAX_PE_IMAGE_SIZE;
+    } else if (!strcmp(key, "watch_count")) {
+        ac->watch_options = true;
+        return parse_u64_opt(val, &ac->watch_count);
+    } else if (!strcmp(key, "watch_scope")) {
+        ac->watch_options = true;
+        if (strcmp(val, "process") && strcmp(val, "thread")) return false;
+        ac->watch_thread = !strcmp(val, "thread");
+    } else if (!strcmp(key, "watchmode")) {
+        if (!strcmp(val, "read")) ac->watchmode = QEMU_PLUGIN_MEM_R;
+        else if (!strcmp(val, "write")) ac->watchmode = QEMU_PLUGIN_MEM_W;
+        else if (!strcmp(val, "rw")) ac->watchmode = QEMU_PLUGIN_MEM_RW;
+        else return false;
+    } else if (!strcmp(key, "page_map")) return parse_bool_opt(val, &ac->page_map);
+    else if (!strcmp(key, "full_every")) return parse_u64_opt(val, &ac->full_every);
+    else if (!strcmp(key, "history") || !strcmp(key, "history_after") || !strcmp(key, "callstack")) {
+        uint64_t n;
+        bool stack = !strcmp(key, "callstack");
+        if (!parse_u64_opt(val, &n) || n > (stack ? MAX_FRAMES : MAX_TB_HISTORY)) return false;
+        if (stack) ac->callstack = (unsigned)n;
+        else if (!strcmp(key, "history")) ac->history = (unsigned)n;
+        else ac->history_after = (unsigned)n;
+    } else if (!strcmp(key, "stack")) {
         uint64_t bytes;
         if (!parse_size(val, &bytes) || bytes > MAX_STACK_BYTES) return false;
         ac->stack_bytes = (size_t)bytes;
@@ -3013,7 +4174,17 @@ static bool validate_anchor(AnchorConfig *ac)
         fprintf(stderr, "[anchor] Anchor #%d requires dumplen= or mode=pe with dumpva=\n", id);
         return false;
     }
-    if ((ac->dumplen_expr || ac->mode == MODE_PE || ac->diff || ac->compress) && !ac->dumpva_expr) {
+    if (!!ac->watch != !!ac->watchlen || (!ac->watch && (ac->watchmode || ac->watch_options)) ||
+        (ac->watchlen && ac->watchlen->op == EX_LITERAL && !ac->watchlen->value)) {
+        fprintf(stderr, "[anchor] Anchor #%d: watch and nonzero watchlen must be used together\n", id);
+        return false;
+    }
+    if (ac->full_every && ac->diff != DIFF_PAGES) {
+        fprintf(stderr, "[anchor] Anchor #%d: full_every requires diff=pages\n", id);
+        return false;
+    }
+    if (!ac->dumpva_expr && (ac->dumplen_expr || ac->mode == MODE_PE ||
+        ((ac->diff || ac->compress || ac->page_map) && !ac->dumps))) {
         fprintf(stderr, "[anchor] Anchor #%d specifies dump options without dumpva=\n", id);
         return false;
     }
@@ -3022,13 +4193,26 @@ static bool validate_anchor(AnchorConfig *ac)
     if (!compile_expr(id, "dumpva", ac->dumpva_expr, &ac->dumpva) ||
         !compile_expr(id, "dumplen", ac->dumplen_expr, &ac->dumplen) ||
         !compile_expr(id, "cond", ac->cond_expr, &ac->condition)) return false;
+    ac->primary.address = ac->dumpva;
+    ac->primary.length = ac->dumplen;
+    ac->primary.pe = ac->mode == MODE_PE;
     ac->needs_context = ac->module || ac->process || ac->pid || ac->tid || needs_guest_context(ac->condition);
     if (!peb_cfg.enabled) {
-        bool needs_peb = ac->needs_context || needs_guest_context(ac->dumpva) ||
+        bool flow_peb = needs_guest_context(ac->onchange) || needs_guest_context(ac->watch) ||
+                        needs_guest_context(ac->watchlen);
+        for (guint j = 0; ac->saves && j < ac->saves->len; j++) {
+            NamedValue *v = g_ptr_array_index(ac->saves, j);
+            flow_peb |= needs_guest_context(v->expr);
+        }
+        bool needs_peb = flow_peb || ac->needs_context || needs_guest_context(ac->dumpva) ||
                          needs_guest_context(ac->dumplen);
         for (guint i = 0; ac->values && i < ac->values->len; i++) {
             NamedValue *v = g_ptr_array_index(ac->values, i);
             needs_peb |= needs_guest_context(v->expr);
+        }
+        for (guint i = 0; ac->dumps && i < ac->dumps->len; i++) {
+            DumpStream *d = g_ptr_array_index(ac->dumps, i);
+            needs_peb |= needs_guest_context(d->address) || needs_guest_context(d->length);
         }
         if (needs_peb) {
             fprintf(stderr, "[anchor] Anchor #%d requires Windows context, incompatible with peb_walk=0\n", id);
@@ -3038,7 +4222,106 @@ static bool validate_anchor(AnchorConfig *ac)
     return true;
 }
 
-static int parse_options(int argc, char **argv)
+/* Link references once at load time. The event path only indexes a frame. */
+static bool bind_saved(const AnchorConfig *ac, Expr *expr)
+{
+    if (!expr) return true;
+    if (expr->op != EX_SAVED) return bind_saved(ac, expr->left) && bind_saved(ac, expr->right);
+    GPtrArray *saves = ac->source ? ac->source->saves : NULL;
+    for (guint j = 0; saves && j < saves->len; j++) {
+        NamedValue *v = g_ptr_array_index(saves, j);
+        if (!strcmp(v->name, expr->reg)) {
+            expr->value = j;
+            return true;
+        }
+    }
+    fprintf(stderr, "[anchor] Anchor #%d: no matching save.%s for $%s\n", ac->id, expr->reg, expr->reg);
+    return false;
+}
+
+static bool link_anchors(void)
+{
+    for (int i = 0; i < num_anchors; i++) {
+        AnchorConfig *a = &anchors[i];
+        if (!a->enable_name) {
+            if (!a->saves) continue;
+            fprintf(stderr, "[anchor] Anchor #%d: save.NAME needs enable=NAME\n", i);
+            return false;
+        }
+        for (int j = 0; j < num_anchors; j++) {
+            if (g_strcmp0(anchors[j].name, a->enable_name)) continue;
+            if (anchors[j].source) {
+                fprintf(stderr, "[anchor] More than one source for %s\n", a->enable_name);
+                return false;
+            }
+            a->target = &anchors[j];
+            anchors[j].source = a;
+            linked_targets |= UINT32_C(1) << j;
+            break;
+        }
+        if (!a->target) {
+            fprintf(stderr, "[anchor] Anchor #%d: unknown target %s\n", i, a->enable_name);
+            return false;
+        }
+    }
+    for (int i = 0; i < num_anchors; i++) {
+        AnchorConfig *a = &anchors[i];
+        unsigned count = 0;
+        for (AnchorConfig *t = a; t; t = t->target) {
+            if (++count > (unsigned)num_anchors) {
+                fprintf(stderr, "[anchor] Cyclic enable= chain from #%d\n", i);
+                return false;
+            }
+        }
+        if (!bind_saved(a, a->condition) || !bind_saved(a, a->onchange) ||
+            !bind_saved(a, a->watch) || !bind_saved(a, a->watchlen) ||
+            !bind_saved(a, a->dumpva) || !bind_saved(a, a->dumplen)) return false;
+        GPtrArray *lists[] = { a->values, a->saves };
+        for (size_t n = 0; n < G_N_ELEMENTS(lists); n++) {
+            for (guint j = 0; lists[n] && j < lists[n]->len; j++) {
+                NamedValue *v = g_ptr_array_index(lists[n], j);
+                if (!bind_saved(a, v->expr)) return false;
+            }
+        }
+        for (guint j = 0; a->dumps && j < a->dumps->len; j++) {
+            DumpStream *d = g_ptr_array_index(a->dumps, j);
+            if (!bind_saved(a, d->address) || !bind_saved(a, d->length)) return false;
+        }
+        if (a->target || a->source || a->onchange) a->needs_context = true;
+    }
+    return true;
+}
+
+static bool same_output(const char *left, const char *right)
+{
+    if (!left || !right) return false;
+    struct stat a, b;
+    if (!stat(left, &a) && !stat(right, &b))
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    g_autofree char *x = g_canonicalize_filename(left, NULL);
+    g_autofree char *y = g_canonicalize_filename(right, NULL);
+    return !strcmp(x, y);
+}
+
+static bool check_report(int argc, char **argv)
+{
+    struct stat info;
+    if (!*report_path || (!lstat(report_path, &info) && !S_ISREG(info.st_mode)) ||
+        same_output(report_path, log_path) || same_output(report_path, control_path) ||
+        same_output(report_path, notify_sock_path) || same_output(report_path, dump_dir)) {
+        fprintf(stderr, "[anchor] report= needs a separate regular file\n");
+        return false;
+    }
+    for (int i = 0; i < argc; i++) {
+        if (g_str_has_prefix(argv[i], "config=") && same_output(report_path, argv[i] + 7)) {
+            fprintf(stderr, "[anchor] Refusing to overwrite config file %s with report=\n", report_path);
+            return false;
+        }
+    }
+    return true;
+}
+
+static int parse_options(int argc, char **argv, bool check_only)
 {
     g_autoptr(GPtrArray) opts = g_ptr_array_new_with_free_func(g_free);
     for (int i = 0; i < argc; i++) {
@@ -3102,6 +4385,7 @@ static int parse_options(int argc, char **argv)
     }
     for (int i = 0; i < num_anchors; i++)
         if (!validate_anchor(&anchors[i])) return -1;
+    if (!link_anchors()) return -1;
     if (log_path) {
         struct stat out, config;
         if (!stat(log_path, &out)) {
@@ -3121,8 +4405,17 @@ static int parse_options(int argc, char **argv)
             fprintf(stderr, "[anchor] control= needs a separate path from sock= and out=\n");
             return -1;
         }
-        if (!bind_control()) return -1;
     }
+    if ((log_path && !*log_path) || (dump_dir && !*dump_dir)) {
+        fprintf(stderr, "[anchor] Empty output path\n");
+        return -1;
+    }
+    if (report_path) {
+        if (!check_report(argc, argv)) return -1;
+        opt_sha256 = opt_entropy = true;
+    }
+    if (check_only) return 0;
+    if (!bind_control()) return -1;
 
     if (dump_dir && (!*dump_dir || g_mkdir_with_parents(dump_dir, 0700) != 0)) {
         fprintf(stderr, "[anchor] Cannot create dump directory '%s': %s\n", dump_dir,
@@ -3142,6 +4435,10 @@ static int parse_options(int argc, char **argv)
         }
     }
 
+    if (report_path && (!check_report(argc, argv) || !open_report())) {
+        if (log_fd >= 0) { close(log_fd); log_fd = -1; }
+        return -1;
+    }
     return 0;
 }
 
@@ -3158,7 +4455,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         fprintf(stderr, "[anchor] Unsupported target: %s\n", info->target_name);
         return -1;
     }
-    if (parse_options(argc, argv) != 0) {
+    if (parse_options(argc, argv, false) != 0) {
         stop_control();
         free_config();
         return -1;
@@ -3180,10 +4477,21 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
     for (int index = 0; index < num_anchors; index++) {
         AnchorConfig *anchor = &anchors[index];
         index_anchor(anchor);
-        if (anchor->dumpva && dedup_enabled)
-            anchor->seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free_stored_dump);
-        if (anchor->dumpva && !anchor->pause_on_hit && !anchor->exit_on_hit) needs_writer = true;
+        if (dedup_enabled) {
+            for (guint n = 0; n <= (anchor->dumps ? anchor->dumps->len : 0); n++) {
+                DumpStream *d = n ? g_ptr_array_index(anchor->dumps, n - 1) : &anchor->primary;
+                if (d->address) d->seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                                               free_stored_dump);
+            }
+        }
+        if ((anchor->dumpva || anchor->dumps) && !anchor->pause_on_hit && !anchor->exit_on_hit)
+            needs_writer = true;
     }
+    if (trace_size) {
+        trace_rings = g_ptr_array_new_with_free_func(g_free);
+        trace_slots = qemu_plugin_scoreboard_new(sizeof(TraceRing *));
+    }
+    if (trace_slots || thread_state) qemu_plugin_register_vcpu_exit_cb(id, vcpu_exit_cb, NULL);
     if (opt_async_write && needs_writer && !opt_fsync_every && queue_bytes_limit) {
         g_atomic_int_set(&writer_running, 1);
         writer_thread = g_thread_new("anchor-writer", writer_thread_func, NULL);
@@ -3206,4 +4514,786 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
     qemu_plugin_register_atexit_cb(id, plugin_atexit_cb, NULL);
 
     return 0;
+}
+
+#ifdef ANCHOR_CHECK
+/* Same parser as the plugin. Never create output files, directories or sockets. */
+int main(int argc, char **argv)
+{
+    if (argc < 2 || !strcmp(argv[1], "--help")) {
+        fprintf(stderr, "Usage: anchor-check FILE.ini [key=value ...]\n"
+                        "       anchor-check key=value [key=value ...]\n");
+        return argc < 2 ? 2 : 0;
+    }
+    g_autofree char *config = NULL;
+    if (!strchr(argv[1], '=')) {
+        config = g_strconcat("config=", argv[1], NULL);
+        argv[1] = config;
+    }
+    bool ok = parse_options(argc - 1, argv + 1, true) == 0;
+    if (ok) printf("[anchor] OK: anchors=%d guest_bits=%d\n", num_anchors, peb_cfg.guest_bits);
+    free_config();
+    return ok ? 0 : 1;
+}
+#endif
+
+/* An HTML5 document with optional end tags stays readable after exit=1
+ * and across linux-user fork(). No guest-controlled text is executable. */
+static const char *const report_template[] = {
+    "<!doctype html>\n"
+    "<html lang=\"ru\"><head>\n"
+    "<meta charset=\"utf-8\">\n"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\">\n"
+    "<title>Anchor · Отчёт QEMU</title>\n"
+    "<style>\n"
+    ":root{color-scheme:dark;--bg:#0b131e;--pane:#101d2a;--box:#152635;--line:#25394b;--fg:#e0eaf4;\n"
+    " --dim:#9bb2c6;--mint:#69e1bc;--blue:#8ebdf5;--amber:#f6bf7d;--red:#ff9b94;--mono:ui-monospace,\"DejaVu Sans Mono\",monospace}\n"
+    "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}\n"
+    "header,.row,.tools,.tabs,.bar,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}\n"
+    "header{height:74px;padding:0 28px;background:#0d1925;border-bottom:1px solid var(--line);gap:16px}\n"
+    "strong{font-weight:650}h1{font:700 22px var(--mono);letter-spacing:-.7px;margin:0}h2{font:600 23px/1.4 var(--mono);margin:0;overflow-wrap:anywhere}\n"
+    "h3,.label{font:600 11px/1.5 system-ui,sans-serif;text-transform:uppercase;letter-spacing:1.35px;color:var(--dim);margin:0}\n"
+    "header .label{border-left:1px solid #35485a;padding-left:17px}small,.dim,footer{color:var(--dim);font-size:12px}\n"
+    ".push{margin-left:auto}.mint{color:var(--mint)}.blue{color:var(--blue)}.warn{color:var(--amber)}.err{color:var(--red)}\n"
+    "code,pre,.mono,input#offset{font:13px/1.65 var(--mono);font-variant-numeric:tabular-nums}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}\n"
+    "button,select,input,.button{font:inherit;color:var(--fg);background:var(--box);border:1px solid #31495c;\n"
+    " border-radius:7px;max-width:100%;padding:7px 11px;line-height:20px;min-width:0}\n"
+    "button,.button,select{cursor:pointer}button:enabled:hover,.button:hover,select:hover{background:#20384a;border-color:#4b6b81}\n"
+    "button:disabled{opacity:.42;cursor:default}input:focus,button:focus-visible,select:focus,.button:focus-within{outline:2px solid var(--mint);outline-offset:1px}\n"
+    ".primary{color:#082b26;background:var(--mint);border-color:var(--mint);font-weight:650}.primary:enabled:hover,.primary:hover{background:#9befd3}\n"
+    "[hidden]{display:none!important}.file{position:absolute;height:1px;width:1px;opacity:0}\n"
+    "#notice{background:#332923;color:#ffcc91;padding:10px 24px;overflow-wrap:anywhere}\n"
+    "#compare{background:#152a36;border-bottom:1px solid #294452;padding:10px 24px}\n"
+    "main{display:grid;grid-template-columns:clamp(320px,26vw,410px) minmax(0,1fr);height:calc(100dvh - var(--top,74px))}\n"
+    "aside{background:#0e1a27;border-right:1px solid var(--line);min-height:0;display:flex;flex-direction:column}\n"
+    ".filters{display:grid;grid-template-columns:1fr 1fr;gap:9px;padding:19px;border-bottom:1px solid var(--line)}\n"
+    ".filters .row,.wide{grid-column:1/-1}.filters .row{padding-bottom:4px}.filters input,.filters select{width:100%;font-size:13px}\n"
+    "#list{overflow:auto;min-height:0;flex:1;scrollbar-color:#345064 transparent}\n"
+    ".item{display:grid;grid-template-columns:1fr auto;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid #203344;\n"
+    " padding:13px 18px 13px 20px;gap:4px 8px;border-radius:0;align-items:center;font-size:13px}\n"
+    ".item:hover{background:#172a38!important}.item[aria-current=true]{background:#18333d!important;box-shadow:inset 3px 0 var(--mint)}\n"
+    ".item .name{display:flex;gap:8px;align-items:center;min-width:0;font:600 13px var(--mono)}\n"
+    ".cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.item code{color:var(--dim);font-size:12px}\n"
+    ".item .n{color:var(--dim);font:12px var(--mono)}.item .addr{font:12px var(--mono);color:var(--dim)}\n"
+    ".dot{height:7px;width:7px;border-radius:50%;background:currentColor;flex:none}\n",
+    "footer{padding:10px 18px;border-top:1px solid var(--line);gap:6px}footer button,.small{padding:3px 9px;font-size:12px}\n"
+    "article{overflow:auto;padding:24px clamp(18px,2.4vw,42px) 36px;scrollbar-color:#345064 transparent}\n"
+    "#focus{max-width:1240px;margin:auto}#headline{align-items:flex-start}#meta{margin:8px 0 16px;gap:7px 18px;color:var(--dim)}\n"
+    "#meta span,#links,#summary,#compare,#facts{overflow-wrap:anywhere}#links:not(:empty){margin-bottom:14px}\n"
+    ".badge{font:12px/1.6 var(--mono);background:#193238;color:var(--mint);padding:3px 8px;border:1px solid #295049;border-radius:5px}\n"
+    ".tabs{gap:20px;border-bottom:1px solid var(--line);margin:8px 0 19px}\n"
+    ".tabs button{padding:10px 0;background:none!important;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--dim)}\n"
+    ".tabs button[aria-selected=true]{color:var(--mint);border-color:var(--mint)}.tabs button:hover{color:white}\n"
+    ".box{border:1px solid var(--line);background:var(--pane);border-radius:11px;overflow:hidden;margin:15px 0}\n"
+    ".pad{padding:18px 20px}.bar{padding:13px 16px;border-bottom:1px solid var(--line);gap:10px}\n"
+    ".bar:last-child{border:0}.tools{gap:9px}.tools select{max-width:min(100%,300px)}\n"
+    "#summary{padding-top:10px}.path{font:12px/1.6 var(--mono);color:var(--dim);overflow-wrap:anywhere}\n"
+    ".hex-scroll{overflow:auto;padding:10px 0 14px;background:#0d1925}\n"
+    ".hexgrid{width:max-content;padding:0 18px;font:13px/1.83 var(--mono)}\n"
+    ".hexrow{display:flex;align-items:center}.hexrow .off{width:11ch;color:#83a3bc}\n"
+    ".hexrow .byte{display:inline-block;width:3ch;text-align:center;border-radius:3px}.hexrow .byte:nth-child(9){margin-right:1ch}\n"
+    ".hexrow .ascii{margin-left:3ch;white-space:pre;color:#a6c1d9}.hexrow:first-child{color:#7d9bb4;padding:2px 0 8px}\n"
+    ".changed{color:#ffd69d;background:#533b28}.hole{color:#ef9c9b;background:#392933}.legend{gap:8px;font-size:12px}\n"
+    "#offset{width:10ch;padding:4px 7px}.foot{padding:11px 16px;border-top:1px solid var(--line)}\n"
+    "table{border-collapse:collapse;width:100%;font:13px/1.6 var(--mono);text-align:left}td,th{padding:8px 16px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}\n"
+    "th{color:var(--dim);font:500 12px system-ui,sans-serif;background:#142332}tr:last-child td{border-bottom:0}\n"
+    "td:first-child{color:var(--blue)}tr.mod td:last-child{color:var(--amber)}.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:16px}\n"
+    ".cols .box{margin:0}.hint{padding:30px 20px;color:var(--dim)}.graph{flex:1;min-width:150px;height:53px;cursor:crosshair}\n"
+    ".graph line{stroke:#314656}.graph polyline{fill:none;stroke:var(--mint);stroke-width:1.7;vector-effect:non-scaling-stroke}\n"
+    ".graph circle{fill:var(--mint);stroke:var(--pane);stroke-width:1.5}.metrics{display:flex;align-items:center;gap:25px;padding:14px 18px}\n"
+    ".metrics strong{font:600 16px/1.7 var(--mono);display:block}.metrics .label{font-size:10px;letter-spacing:1px}\n"
+    "#raw{max-height:68vh;overflow:auto}#raw pre{font-size:12px}details summary{cursor:pointer;color:var(--blue)}\n"
+    "#message{font-size:13px;color:var(--amber);overflow-wrap:anywhere}#status{font:12px var(--mono);color:var(--dim)}\n"
+    "@media(max-width:980px){header{padding:0 16px;gap:12px}header .label{display:none}.metrics{gap:14px;flex-wrap:wrap}.tabs{gap:12px}}\n"
+    "@media(max-width:760px){header{height:auto;min-height:65px;padding:12px 14px;gap:9px}header #status{width:100%;order:4}\n"
+    "main{display:block;height:auto}aside{height:420px;max-height:60dvh;border-bottom:1px solid var(--line);border-right:0}\n"
+    ".filters{padding:13px;gap:6px}.item{padding:10px 15px}article{padding:18px 13px}h2{font-size:19px}.tabs{font-size:13px;gap:10px}\n",
+    ".metrics .graph{flex-basis:100%}.pad{padding:14px}.bar{padding:10px}.box{overflow:auto}header .button{font-size:13px}}\n"
+    "</style></head>\n"
+    "<body>\n"
+    "<header>\n"
+    "<svg width=\"33\" height=\"38\" viewBox=\"0 0 50 58\" fill=\"none\" stroke=\"#69e1bc\" stroke-width=\"3.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">\n"
+    "<circle cx=\"25\" cy=\"10\" r=\"6\"/><path d=\"M25 16v36M14 23h22M5 35q2 13 20 17 18-4 20-17M1 41l4-7 7 4m26 0 7-4 4 7\"/></svg>\n"
+    "<h1>anchor</h1><span class=\"label\">QEMU · TCG</span><span class=\"push\" id=\"status\"></span>\n"
+    "<label class=\"button\" title=\"Открыть другой отчёт HTML или лог JSONL\">Сравнить запуски<input class=\"file\" id=\"compareFile\" type=\"file\" accept=\".html,.htm,.jsonl,.ndjson\"></label>\n"
+    "</header>\n"
+    "<div id=\"compare\" class=\"row\" hidden><span id=\"comparison\"></span><button class=\"small push\" id=\"swap\">Поменять местами</button><button class=\"small\" id=\"removeCompare\">Закрыть</button></div>\n"
+    "<div id=\"notice\" role=\"alert\" hidden></div>\n"
+    "<main>\n"
+    "<aside>\n"
+    "<div class=\"filters\">\n"
+    "<div class=\"row\"><h3>События</h3><span class=\"push mono\" id=\"total\"></span><button class=\"small\" id=\"clear\">Сбросить</button></div>\n"
+    "<input class=\"wide\" type=\"search\" id=\"query\" placeholder=\"Якорь, адрес, инструкция…\" aria-label=\"Поиск по событиям\">\n"
+    "<select id=\"module\" aria-label=\"Модуль\"></select><select id=\"thread\" aria-label=\"Процесс и поток\"></select>\n"
+    "<select id=\"kind\" class=\"wide\" aria-label=\"Тип события\"><option value=\"\">Все события</option><option value=\"hit\">Якоря</option><option value=\"write\">Записи</option><option value=\"read\">Чтения</option><option value=\"error\">Ошибки</option></select>\n"
+    "</div>\n"
+    "<div id=\"list\" aria-label=\"Лента событий\"></div>\n"
+    "<footer><span id=\"range\"></span><button class=\"push\" id=\"back\" aria-label=\"Назад\">←</button><button id=\"forward\" aria-label=\"Вперёд\">→</button></footer>\n"
+    "</aside>\n"
+    "<article id=\"details\"><div id=\"focus\">\n"
+    "<div id=\"headline\" class=\"row\"></div><div class=\"row\" id=\"meta\"></div><div id=\"links\" class=\"row\"></div>\n"
+    "<div id=\"tabs\" class=\"tabs\" role=\"tablist\"></div>\n"
+    "<div id=\"content\"></div>\n"
+    "<details id=\"stats\" class=\"box pad\"><summary>Статистика плагина</summary><pre></pre></details>\n"
+    "</div></article>\n"
+    "</main>\n"
+    "<noscript>Для просмотра отчёта включи JavaScript в браузере.</noscript>\n"
+    "<script id=\"engine\">\n"
+    "'use strict';\n"
+    "const tag = '<script type=\"application/json\" data-anchor>';\n"
+    "const maxImage = 512 * 1024 * 1024;\n"
+    "const fileName = path => String(path || '').split('/').pop();\n"
+    "const keyOf = h => [h.host_pid || 0, h.generation || 0, h.anchor, h.hit].join('/');\n"
+    "const anchorName = h => h.name || '#' + h.anchor;\n"
+    "const thread = h => (h.pid || h.host_pid || '—') + ' / ' + (h.tid || 'CPU ' + h.vcpu);\n"
+    "const pc = h => h.module && h.rva ? h.module + '+' + h.rva : h.rip || h.pc || '—';\n"
+    "const dumpList = h => !h ? [] : [\n"
+    "  ...(h.dump_error || h.dump_va ? [['', h]] : []), ...Object.entries(h.dumps || {})\n"
+    "];\n"
+    "const dumpAt = (h, name) => new Map(dumpList(h)).get(name);\n"
+    "const hex = n => n.toString(16).padStart(2, '0');\n"
+    "const hexText = bytes => Array.from(bytes, hex).join('');\n"
+    "const validSize = n => Number.isSafeInteger(n) && n >= 0 && n <= maxImage;\n"
+    "function locationKey(h) {\n"
+    "  return JSON.stringify([anchorName(h), h.access || 'hit', pc(h).toLowerCase()]);\n"
+    "}\n"
+    "function regValue(h, name) {\n"
+    "  const value = h.regs && h.regs[name];\n"
+    "  if (!h.module || !value) return value;\n"
+    "  if (['rip','eip','ip'].includes(name) && h.rva) return pc(h).toLowerCase();\n",
+    "  if (!/^0x[0-9a-f]{1,16}$/i.test(h.module_base) || !Number.isSafeInteger(h.module_size) || !/^0x[0-9a-f]{1,16}$/i.test(value)) return value;\n"
+    "  const rva = BigInt(value) - BigInt(h.module_base);\n"
+    "  return rva >= 0 && rva < h.module_size ? h.module.toLowerCase() + '+0x' + rva.toString(16) : value;\n"
+    "}\n"
+    "function availability(d) {\n"
+    "  const m = d.page_map;\n"
+    "  return !m || /^A+={0,2}$/.test(m.unreadable) ? '' : [m.first_offset,m.count,m.unreadable].join('/');\n"
+    "}\n"
+    "function differences(a, b) {\n"
+    "  const changes = [];\n"
+    "  if (!b) return ['нет пары'];\n"
+    "  if (a.access) {\n"
+    "    for (const k of ['offset', 'size', 'value_hex', 'previous_hex']) {\n"
+    "      if (a[k] !== b[k]) changes.push(k);\n"
+    "    }\n"
+    "  }\n"
+    "  for (const k of new Set([...Object.keys(a.regs || {}), ...Object.keys(b.regs || {})])) {\n"
+    "    if (regValue(a, k) !== regValue(b, k)) changes.push(k);\n"
+    "  }\n"
+    "  for (const field of ['values','saved']) {\n"
+    "    const x = a[field] || {}, y = b[field] || {};\n"
+    "    for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) {\n"
+    "      if (x[k] !== y[k]) changes.push(field + '.' + k);\n"
+    "    }\n"
+    "  }\n"
+    "  if (a.onchange !== b.onchange) changes.push('onchange');\n"
+    "  const names = new Set([...dumpList(a), ...dumpList(b)].map(([name]) => name));\n"
+    "  for (const name of names) {\n"
+    "    const x = dumpAt(a, name), y = dumpAt(b, name);\n"
+    "    if (!x || !y || x.dump_error !== y.dump_error || x.captured_len !== y.captured_len ||\n"
+    "        (x.sha256 && y.sha256 ? x.sha256 !== y.sha256 : x.xxh64 !== y.xxh64) ||\n"
+    "        availability(x) !== availability(y)) {\n"
+    "      changes.push(name || 'дамп');\n"
+    "    }\n"
+    "  }\n"
+    "  return changes;\n"
+    "}\n"
+    "function pairRuns(a, b) {\n"
+    "  const buckets = new Map(), pairs = new Map(), used = new Set();\n"
+    "  for (const h of b.rows) {\n"
+    "    const k = locationKey(h);\n"
+    "    if (!buckets.has(k)) buckets.set(k, {list: [], next: 0});\n"
+    "    buckets.get(k).list.push(h);\n"
+    "  }\n"
+    "  for (const h of a.rows) {\n"
+    "    const v = buckets.get(locationKey(h));\n"
+    "    const other = v && v.list[v.next++];\n"
+    "    if (other) used.add(other);\n"
+    "    pairs.set(h, {other, changes: differences(h, other)});\n"
+    "  }\n"
+    "  return {pairs, extra: b.rows.filter(h => !used.has(h))};\n"
+    "}\n"
+    "class Run {\n"
+    "  constructor() {\n"
+    "    this.rows = []; this.files = new Map(); this.parts = new Map(); this.local = new Map();\n"
+    "    this.byHit = new Map(); this.tails = new Map(); this.prev = new Map(); this.next = new Map();\n"
+    "    this.exits = []; this.start = null; this.bad = 0;\n"
+    "  }\n"
+    "  add(row) {\n"
+    "    if (!row || typeof row.event !== 'string') throw Error('Нет поля event');\n"
+    "    if (row.event === 'snapshot_data') {\n"
+    "      if (!this.parts.has(row.file)) this.parts.set(row.file, []);\n"
+    "      this.parts.get(row.file).push(row);\n"
+    "    } else if (row.event === 'plugin_start') {\n"
+    "      if (!Number.isSafeInteger(row.ts)) throw Error('Нет времени начала');\n"
+    "      this.start = row;\n"
+    "    }\n"
+    "    else if (row.event === 'plugin_exit') this.exits.push(row);\n"
+    "    else if (row.event === 'history_after') {\n"
+    "      if (!Array.isArray(row.history_after)) throw Error('Нет блоков');\n"
+    "      this.tails.set(keyOf(row), row);\n"
+    "    }\n"
+    "    else if (row.event === 'anchor_hit' || row.event === 'memory_access') {\n"
+    "      if (!Number.isSafeInteger(row.ts) || !Number.isSafeInteger(row.hit) ||\n"
+    "          !Number.isSafeInteger(row.anchor) || typeof row.rip !== 'string' ||\n"
+    "          [row.name,row.module,row.rva,row.process].some(s => s != null && typeof s !== 'string') ||\n"
+    "          dumpList(row).some(([, d]) => !d || typeof d !== 'object') ||\n"
+    "          (row.history && !Array.isArray(row.history)) || (row.callstack && !Array.isArray(row.callstack))) {\n"
+    "        throw Error('Неверное событие');\n"
+    "      }\n"
+    "      this.rows.push(row);\n",
+    "      if (row.event === 'anchor_hit') this.byHit.set(keyOf(row), row);\n"
+    "      for (const [, d] of dumpList(row)) {\n"
+    "        if (!d || !d.dump_path) continue;\n"
+    "        const name = fileName(d.dump_path);\n"
+    "        this.files.set(name, this.files.has(name) ? null : d);\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  finish() {\n"
+    "    this.rows.sort((a, b) => a.ts - b.ts || a.anchor - b.anchor ||\n"
+    "      a.hit - b.hit || (a.watch_event || 0) - (b.watch_event || 0));\n"
+    "    const last = new Map();\n"
+    "    for (const h of this.rows) {\n"
+    "      if (h.access) continue;\n"
+    "      const k = [h.host_pid, h.generation, h.anchor, h.cr3, thread(h)].join('/');\n"
+    "      if (last.has(k)) this.prev.set(h, last.get(k));\n"
+    "      last.set(k, h);\n"
+    "      const source = this.source(h);\n"
+    "      if (source) this.next.set(source,h);\n"
+    "    }\n"
+    "    return this;\n"
+    "  }\n"
+    "  source(h) {\n"
+    "    if (h.access) return this.byHit.get(keyOf(h));\n"
+    "    if (!h.linked_hit) return;\n"
+    "    return this.byHit.get(keyOf({host_pid:h.host_pid, generation:h.linked_generation,\n"
+    "                                 anchor:h.linked_anchor, hit:h.linked_hit}));\n"
+    "  }\n"
+    "}\n"
+    "function parseRun(text) {\n"
+    "  const run = new Run();\n"
+    "  for (let line of text.split('\\n')) {\n"
+    "    if (line.startsWith(tag) && line.trimEnd().endsWith('<' + '/script>')) {\n"
+    "      line = line.trimEnd().slice(tag.length, -9);\n"
+    "    } else if (!line.trimStart().startsWith('{\"')) continue;\n"
+    "    try { run.add(JSON.parse(line)); } catch (_) { run.bad++; }\n"
+    "  }\n"
+    "  if (!run.start && !run.rows.length) throw Error('Выбери HTML или JSONL от Anchor');\n"
+    "  return run.finish();\n"
+    "}\n"
+    "function unreadable(d) {\n"
+    "  const m = d.page_map;\n"
+    "  if (!m) return () => false;\n"
+    "  const bits = atob(m.unreadable);\n"
+    "  if (m.page_size !== 4096 || !validSize(m.first_offset) || m.first_offset >= 4096 ||\n"
+    "      !validSize(m.count) || m.count !== Math.ceil((m.first_offset + (d.req_len || d.captured_len)) / 4096) ||\n"
+    "      bits.length !== Math.ceil(m.count / 8)) throw Error('Повреждена карта страниц');\n"
+    "  return i => {\n"
+    "    const page = Math.floor((m.first_offset + i) / 4096);\n"
+    "    return !!(bits.charCodeAt(page >> 3) & (1 << (page & 7)));\n"
+    "  };\n"
+    "}\n"
+    "async function payload(run, d) {\n"
+    "  const name = fileName(d.dump_path), n = d.dumped_len;\n"
+    "  if (!validSize(n) || n > d.captured_len) throw Error('Неверный размер ' + name);\n"
+    "  const parts = run.parts.get(name);\n"
+    "  if (parts || !n) {\n"
+    "    const data = new Uint8Array(n);\n"
+    "    let pos = 0;\n"
+    "    for (const chunk of parts || []) {\n"
+    "      if (chunk.offset !== pos || typeof chunk.data !== 'string' || chunk.data.length > 262144) {\n"
+    "        throw Error('Неверный фрагмент ' + name);\n"
+    "      }\n"
+    "      const raw = atob(chunk.data);\n"
+    "      if (!raw.length || pos + raw.length > n) throw Error('Лишние байты в ' + name);\n"
+    "      for (let i = 0; i < raw.length; i++) data[pos++] = raw.charCodeAt(i);\n"
+    "    }\n"
+    "    if (pos !== n) throw Error('Неполный файл ' + name);\n"
+    "    return data;\n"
+    "  }\n"
+    "  const plain = name.endsWith('.zst') && run.local.get(name.slice(0, -4));\n"
+    "  const file = plain || run.local.get(name);\n"
+    "  if (!file) throw Error('Добавь файл ' + name + ' через «Выбрать дампы»');\n"
+    "  let stream = file.stream();\n"
+    "  if (!plain && d.compression === 'zstd') {\n"
+    "    try { stream = stream.pipeThrough(new DecompressionStream('zstd')); }\n"
+    "    catch (_) { throw Error('Распакуй ' + name + ' и добавь файл без .zst'); }\n"
+    "  }\n"
+    "  const reader = stream.getReader(), data = new Uint8Array(n);\n"
+    "  let pos = 0;\n"
+    "  for (;;) {\n"
+    "    const {value, done} = await reader.read();\n"
+    "    if (done) break;\n"
+    "    if (pos + value.length > n) { await reader.cancel(); throw Error('Файл длиннее ожидаемого'); }\n",
+    "    data.set(value, pos); pos += value.length;\n"
+    "  }\n"
+    "  if (pos !== n) throw Error('Неполный файл ' + name);\n"
+    "  return data;\n"
+    "}\n"
+    "async function restore(run, d) {\n"
+    "  if (!d || d.dump_error) throw Error(d && d.dump_error || 'Нет дампа');\n"
+    "  const len = d.captured_len, chain = [], visited = new Set();\n"
+    "  if (!len || !validSize(len)) throw Error('Неверный размер снимка');\n"
+    "  for (let p = d; ; ) {\n"
+    "    if (!p) throw Error('Не найдена база снимка');\n"
+    "    if (visited.has(p)) throw Error('Цикл в цепочке снимков');\n"
+    "    visited.add(p);\n"
+    "    if (p.captured_len !== len) throw Error('Не совпадает размер базы');\n"
+    "    if (p.dedup_of) { p = run.files.get(p.dedup_of); continue; }\n"
+    "    if (!p.dump_path || run.files.get(fileName(p.dump_path)) !== p) throw Error('Неоднозначное имя дампа');\n"
+    "    chain.push(p);\n"
+    "    if (p.snapshot_kind !== 'delta') break;\n"
+    "    p = run.files.get(p.base_path);\n"
+    "  }\n"
+    "  const full = chain.pop();\n"
+    "  if (full.dumped_len !== len) throw Error('Неверный размер полного снимка');\n"
+    "  const bytes = await payload(run, full);\n"
+    "  while (chain.length) {\n"
+    "    const part = chain.pop(), patch = await payload(run, part);\n"
+    "    let pos = 0, end = 0;\n"
+    "    if (!Array.isArray(part.changed_ranges)) throw Error('Нет индекса дельты');\n"
+    "    for (const r of part.changed_ranges) {\n"
+    "      if (!validSize(r.off) || !validSize(r.len) || !r.len || r.off < end ||\n"
+    "          r.off + r.len > len || pos + r.len > patch.length) throw Error('Неверный диапазон дельты');\n"
+    "      bytes.set(patch.subarray(pos, pos + r.len), r.off);\n"
+    "      pos += r.len; end = r.off + r.len;\n"
+    "    }\n"
+    "    if (pos !== patch.length || pos !== part.changed_bytes) throw Error('Неверная длина дельты');\n"
+    "  }\n"
+    "  if (d.sha256) {\n"
+    "    if (!globalThis.crypto || !crypto.subtle) throw Error('Открой отчёт локально для проверки SHA-256');\n"
+    "    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));\n"
+    "    if (hexText(digest) !== d.sha256) throw Error('Не совпадает SHA-256 снимка');\n"
+    "  }\n"
+    "  return {bytes, hole:unreadable(d)};\n"
+    "}\n"
+    "</script>\n"
+    "<script id=\"viewer\">\n"
+    "'use strict';\n"
+    "document.addEventListener('DOMContentLoaded', () => {\n"
+    "  const $ = id => document.getElementById(id);\n"
+    "  const el = (tagName, cls, value) => {\n"
+    "    const item = document.createElement(tagName);\n"
+    "    if (cls) item.className = cls;\n"
+    "    if (value !== undefined) item.textContent = value;\n"
+    "    return item;\n"
+    "  };\n"
+    "  const button = (text, fn, cls) => {\n"
+    "    const b = el('button', cls, text);\n"
+    "    b.onclick = fn;\n"
+    "    return b;\n"
+    "  };\n"
+    "  const fmt = n => Number(n).toLocaleString('ru-RU');\n"
+    "  const label = h => anchorName(h) + ' · ' + h.hit;\n"
+    "  const type = h => h.access === 'write' ? 'Запись' : h.access ? 'Чтение' : 'Якорь';\n"
+    "  const hasError = h => h.watch_error || h.link_error || dumpList(h).some(([, d]) => d.dump_error);\n"
+    "  const info = s => { $('notice').textContent = s; $('notice').hidden = !s; resize(); };\n"
+    "  const resize = () => document.documentElement.style.setProperty('--top', $('notice').offsetHeight +\n"
+    "    $('compare').offsetHeight + document.querySelector('header').offsetHeight + 'px');\n"
+    "  const mainRun = new Run();\n"
+    "  for (const script of document.querySelectorAll('script[data-anchor]')) {\n"
+    "    try { mainRun.add(JSON.parse(script.textContent)); } catch (_) { mainRun.bad++; }\n"
+    "    script.remove();\n"
+    "  }\n"
+    "  mainRun.finish();\n"
+    "  let active = mainRun, second = null, comparison, selected, matched, filtered = [], page = 0;\n"
+    "  let tab = '', stream = '', rendering = 0, importId = 0, importedName = '';\n",
+    "  const pageSize = 100;\n"
+    "  const now = h => ' +' + ((h.ts - (active.start || active.rows[0]).ts) / 1000).toFixed(3) + ' мс';\n"
+    "  function populate(id, title, values) {\n"
+    "    const select = $(id);\n"
+    "    select.replaceChildren(new Option(title, ''));\n"
+    "    const counts = new Map();\n"
+    "    for (const s of values) if (s) counts.set(s, (counts.get(s) || 0) + 1);\n"
+    "    for (const [s, n] of counts) select.add(new Option(s + ' (' + n + ')', s));\n"
+    "    select.disabled = !counts.size;\n"
+    "  }\n"
+    "  function load(preferred) {\n"
+    "    comparison = second ? pairRuns(active, second) : null;\n"
+    "    $('compare').hidden = !comparison;\n"
+    "    $('status').textContent = 'Срабатывания ' + fmt(active.byHit.size) + '  ·  Память ' +\n"
+    "      fmt(active.rows.length - active.byHit.size);\n"
+    "    $('status').title = active.start ? new Date(active.start.ts / 1000).toLocaleString('ru-RU') : '';\n"
+    "    if (comparison) {\n"
+    "      const pairs = [...comparison.pairs.values()];\n"
+    "      $('comparison').textContent = (active === mainRun ? 'A ↔ B' : 'B ↔ A') + '  ·  ' + importedName +\n"
+    "        '  ·  с отличиями ' + fmt(pairs.filter(x => x.other && x.changes.length).length) +\n"
+    "        '  ·  без пары здесь ' + fmt(pairs.filter(x => !x.other).length) + '  ·  там ' + fmt(comparison.extra.length);\n"
+    "    }\n"
+    "    $('kind').querySelectorAll('[data-compare]').forEach(x => x.remove());\n"
+    "    if (second) for (const [k,v] of [['diff','Есть отличия'], ['missing','Нет пары']]) {\n"
+    "      const option = new Option(v, k); option.dataset.compare = '1'; $('kind').add(option);\n"
+    "    }\n"
+    "    populate('module', 'Все модули', active.rows.map(h => h.module));\n"
+    "    populate('thread', 'Все потоки', active.rows.map(thread));\n"
+    "    $('stats').querySelector('pre').textContent = JSON.stringify([active.start, ...active.exits].filter(Boolean), null, 2);\n"
+    "    $('stats').hidden = !active.start && !active.exits.length;\n"
+    "    const bad = active.bad + (second ? second.bad : 0);\n"
+    "    info(bad ? 'Не удалось прочитать записей: ' + bad : '');\n"
+    "    clear(preferred);\n"
+    "  }\n"
+    "  function clear(preferred) {\n"
+    "    for (const id of ['query', 'kind', 'thread', 'module']) $(id).value = '';\n"
+    "    filter(preferred);\n"
+    "  }\n"
+    "  function filter(preferred) {\n"
+    "    const q = $('query').value.toLowerCase().trim(), m = $('module').value, t = $('thread').value, k = $('kind').value;\n"
+    "    filtered = active.rows.filter(h => {\n"
+    "      if ((m && h.module !== m) || (t && thread(h) !== t)) return false;\n"
+    "      if (k === 'error') { if (!hasError(h)) return false; }\n"
+    "      else if (k === 'diff' || k === 'missing') {\n"
+    "        const pair = comparison.pairs.get(h);\n"
+    "        if (k === 'diff' ? !pair.other || !pair.changes.length : pair.other) return false;\n"
+    "      } else if (k && k !== (h.access || 'hit')) return false;\n"
+    "      return !q || [anchorName(h), h.rip, pc(h), h.process, h.disas, h.symbol, h.access_va, h.dump_va,\n"
+    "        h.value_hex, h.pid, h.tid, h.hit, ...dumpList(h).map(([name]) => name)].join(' ').toLowerCase().includes(q);\n"
+    "    });\n"
+    "    const h = filtered.includes(preferred) ? preferred : filtered[0];\n"
+    "    page = Math.max(0, Math.floor(filtered.indexOf(h) / pageSize));\n"
+    "    list(h);\n"
+    "  }\n"
+    "  function list(h) {\n"
+    "    $('list').replaceChildren(); $('list').scrollTop = 0;\n"
+    "    const start = page * pageSize, end = Math.min(filtered.length, start + pageSize);\n"
+    "    $('total').textContent = fmt(filtered.length) + ' / ' + fmt(active.rows.length);\n"
+    "    $('range').textContent = filtered.length ? fmt(start + 1) + '–' + fmt(end) + ' из ' + fmt(filtered.length) : 'Нет событий';\n"
+    "    $('back').disabled = page === 0;\n"
+    "    $('forward').disabled = end === filtered.length;\n",
+    "    for (const row of filtered.slice(start, end)) {\n"
+    "      const b = button('', () => select(row), 'item');\n"
+    "      b.dataset.index = String($('list').childElementCount + start);\n"
+    "      const n = el('span', 'name');\n"
+    "      const color = hasError(row) ? 'err' : row.access === 'write' ? 'warn' : row.access ? 'blue' : 'mint';\n"
+    "      n.append(el('span', 'dot ' + color), el('span', 'cut', row.access ? type(row) + ' +' + row.offset : label(row)));\n"
+    "      const pair = comparison && comparison.pairs.get(row);\n"
+    "      const flag = pair && pair.changes.length ? (pair.other ? ' ≠' : ' ∅') : '';\n"
+    "      b.append(n, el('span', 'n', now(row) + flag), el('span', 'addr cut', pc(row)),\n"
+    "               el('code', '', row.tid ? 'TID ' + row.tid : 'CPU ' + row.vcpu));\n"
+    "      $('list').append(b);\n"
+    "    }\n"
+    "    select(h || filtered[start]);\n"
+    "  }\n"
+    "  function jump(h) {\n"
+    "    const idx = filtered.indexOf(h);\n"
+    "    if (idx < 0) return clear(h);\n"
+    "    if (Math.floor(idx / pageSize) !== page) { page = Math.floor(idx / pageSize); list(h); }\n"
+    "    else select(h);\n"
+    "  }\n"
+    "  function select(h) {\n"
+    "    selected = h;\n"
+    "    const pair = h && comparison && comparison.pairs.get(h);\n"
+    "    matched = pair ? pair.other : active.prev.get(h);\n"
+    "    for (const b of $('list').children) {\n"
+    "      const chosen = filtered[Number(b.dataset.index)] === h;\n"
+    "      b.setAttribute('aria-current', chosen);\n"
+    "      if (chosen) {\n"
+    "        const list = $('list'), r = b.getBoundingClientRect(), l = list.getBoundingClientRect();\n"
+    "        if (r.bottom > l.bottom) list.scrollTop += r.bottom - l.bottom;\n"
+    "        if (r.top < l.top) list.scrollTop -= l.top - r.top;\n"
+    "      }\n"
+    "    }\n"
+    "    $('details').scrollTop = 0;\n"
+    "    for (const id of ['headline', 'meta', 'links', 'tabs', 'content']) $(id).replaceChildren();\n"
+    "    rendering++;\n"
+    "    if (!h) {\n"
+    "      $('content').append(el('div', 'box hint', active.rows.length ? 'По этим фильтрам событий нет.' :\n"
+    "        'Якоря не сработали. Счётчики по каждому якорю есть в статистике плагина.'));\n"
+    "      return;\n"
+    "    }\n"
+    "    $('headline').append(el('h2','',pc(h)), el('span','badge',type(h) + ' · ' + label(h)),\n"
+    "                         el('span','push dim mono',now(h)));\n"
+    "    const fields = [h.process, h.module && h.rip, h.disas, h.symbol, 'CPU ' + h.vcpu,\n"
+    "      h.pid && 'PID ' + h.pid, h.tid && 'TID ' + h.tid, h.host_pid && 'QEMU ' + h.host_pid,\n"
+    "      h.onchange && 'onchange ' + (h.previous_value ? h.previous_value + ' → ' : '') + h.onchange,\n"
+    "      h.watch_error, h.link_error];\n"
+    "    if (!h.access && h.watch_va) fields.push('watch ' + h.watch_va + ' · ' + fmt(h.watch_len) + ' Б');\n"
+    "    for (const f of fields) if (f) $('meta').append(el('span','mono',f));\n"
+    "    if (pair) $('links').append(el('span', pair.changes.length ? 'warn' : 'mint',\n"
+    "      pair.other ? 'Пара ' + pc(pair.other) + ' · ' + label(pair.other) +\n"
+    "        (pair.changes.length ? '  ·  Отличия: ' + pair.changes.join(', ') : '  ·  Совпадает') : 'Во втором запуске нет пары'));\n"
+    "    for (const [title, dest] of [['К якорю',active.source(h)], ['К выходу',active.next.get(h)]]) {\n"
+    "      if (dest) $('links').append(button(title + ' · ' + label(dest), () => jump(dest), 'small'));\n"
+    "    }\n"
+    "    const names = [];\n"
+    "    if (h.access) names.push(['access','Доступ к памяти']);\n"
+    "    if (dumpList(h).length) names.push(['memory','Память']);\n"
+    "    if (h.regs || h.values || h.saved) names.push(['regs','Регистры и значения']);\n"
+    "    if (h.callstack || h.stack || h.history || h.history_after_requested) names.push(['trace','Стек и путь']);\n"
+    "    names.push(['json','JSON']);\n",
+    "    if (!names.some(x => x[0] === tab) || tab === 'access') tab = names[0][0];\n"
+    "    for (const [id, title] of names) {\n"
+    "      const b = button(title, () => { tab = id; draw(); });\n"
+    "      b.dataset.tab = id; b.setAttribute('role','tab'); $('tabs').append(b);\n"
+    "    }\n"
+    "    draw();\n"
+    "  }\n"
+    "  function draw() {\n"
+    "    const body = $('content'), h = selected, token = ++rendering;\n"
+    "    body.replaceChildren();\n"
+    "    for (const b of $('tabs').children) b.setAttribute('aria-selected', b.dataset.tab === tab);\n"
+    "    if (tab === 'memory') memory(h, token).catch(e => {\n"
+    "      if (token === rendering) body.append(el('p','err',e.message));\n"
+    "    });\n"
+    "    if (tab === 'regs') {\n"
+    "      for (const [name, title] of [['regs','Регистры'],['values','Выражения'],['saved','Сохранено']]) {\n"
+    "        if (!h[name]) continue;\n"
+    "        const old = matched && matched[name], data = h[name];\n"
+    "        const rows = Object.entries(data).map(([k,v]) => [k, old && old[k], v]);\n"
+    "        table(body, [title, second ? 'Другой запуск' : 'До', 'Сейчас'], rows, k =>\n"
+    "          old && (name === 'regs' ? regValue(h, k) !== regValue(matched, k) : old[k] !== data[k]));\n"
+    "      }\n"
+    "    }\n"
+    "    if (tab === 'access') {\n"
+    "      const rows = [['Адрес инструкции',pc(h)], ['Адрес доступа',h.access_va], ['Размер доступа',h.access_size],\n"
+    "        ['Буфер',h.watch_va], ['Смещение',h.offset], ['Байт в диапазоне',h.size]];\n"
+    "      if (h.previous_hex) rows.push(['Было',h.previous_hex]);\n"
+    "      rows.push([h.access === 'write' ? 'Записано' : 'Прочитано',h.value_hex]);\n"
+    "      if (matched) rows.push(['Другой запуск',matched.value_hex]);\n"
+    "      table(body,['Поле','Значение'],rows);\n"
+    "    }\n"
+    "    if (tab === 'trace') {\n"
+    "      const tail = active.tails.get(keyOf(h));\n"
+    "      for (const [name, arr, reason] of [['Стек вызовов',h.callstack,h.callstack_stop],\n"
+    "        ['Блоки до',h.history],['Блоки после',tail && tail.history_after,tail && tail.reason]]) {\n"
+    "        if (arr) table(body,['#',name,'Адрес'],arr.map((x,i) => [i,pc(x),x.pc]));\n"
+    "        if (reason) body.append(el('p','dim',name + ' · ' + reason));\n"
+    "      }\n"
+    "      if (h.history_after_requested && !tail) body.append(el('p','warn','Нет продолжения трассы'));\n"
+    "      if (h.stack) body.append(el('pre','box pad',h.stack.va + '\\n' + (h.stack.hex || '').replace(/.{32}/g,'$&\\n')));\n"
+    "    }\n"
+    "    if (tab === 'json') {\n"
+    "      const raw = el('div','box pad'); raw.id = 'raw';\n"
+    "      for (const o of [h, !h.access && active.tails.get(keyOf(h)), second && matched])\n"
+    "        if (o) raw.append(el('pre','',JSON.stringify(o, null, 2)));\n"
+    "      body.append(raw);\n"
+    "    }\n"
+    "  }\n"
+    "  function table(body, head, rows, mod) {\n"
+    "    const box = el('div','box'), t = el('table'), tr = el('tr');\n"
+    "    for (const cell of head) tr.append(el('th','',cell));\n"
+    "    t.append(tr);\n"
+    "    for (const row of rows) {\n"
+    "      const line = el('tr',mod && mod(row[0]) ? 'mod' : '');\n"
+    "      for (const val of row) line.append(el('td','',val == null ? '—' : val));\n"
+    "      t.append(line);\n"
+    "    }\n"
+    "    box.append(t); body.append(box);\n"
+    "  }\n"
+    "  function graph(box, h, streamName) {\n"
+    "    const points = active.rows.filter(x => !x.access && x.anchor === h.anchor &&\n"
+    "      x.host_pid === h.host_pid && x.generation === h.generation &&\n"
+    "      Number.isFinite((dumpAt(x,streamName) || {}).entropy));\n"
+    "    if (!points.length) return;\n"
+    "    const pos = points.indexOf(h);\n"
+    "    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');\n"
+    "    function shape(name, values) {\n"
+    "      const o = document.createElementNS(svg.namespaceURI,name);\n",
+    "      for (const [k,v] of Object.entries(values)) o.setAttribute(k,v);\n"
+    "      svg.append(o);\n"
+    "    }\n"
+    "    const width = 300, height = 50;\n"
+    "    svg.setAttribute('class','graph'); svg.setAttribute('viewBox','0 0 300 50'); svg.setAttribute('preserveAspectRatio','none');\n"
+    "    svg.setAttribute('role','img'); svg.setAttribute('aria-label','Энтропия по срабатываниям');\n"
+    "    const values = points.map(x => dumpAt(x,streamName).entropy);\n"
+    "    let lo = 8, hi = 0;\n"
+    "    for (const v of values) { lo = Math.min(lo,v); hi = Math.max(hi,v); }\n"
+    "    const x = i => points.length === 1 ? width / 2 : 5 + i * (width - 10) / (points.length - 1);\n"
+    "    const y = i => hi === lo ? height / 2 : 44 - (values[i] - lo) / (hi - lo) * 38;\n"
+    "    for (const v of [6,25,44]) shape('line',{x1:0,x2:width,y1:v,y2:v});\n"
+    "    const poly = [];\n"
+    "    for (let i = 0; i < points.length; i += Math.ceil(points.length / 900)) poly.push(x(i) + ',' + y(i));\n"
+    "    poly.push(x(points.length-1) + ',' + y(points.length-1));\n"
+    "    shape('polyline',{points:poly.join(' ')});\n"
+    "    if (pos >= 0) shape('circle',{cx:x(pos),cy:y(pos),r:4});\n"
+    "    const hint = document.createElementNS(svg.namespaceURI,'title');\n"
+    "    svg.append(hint);\n"
+    "    const index = e => Math.min(points.length - 1,Math.max(0,Math.round(\n"
+    "      ((e.clientX - svg.getBoundingClientRect().left) * width / svg.clientWidth - 5) / (width - 10) * (points.length - 1))));\n"
+    "    svg.onmousemove = e => { const i = index(e); hint.textContent = label(points[i]) + '  ·  ' + values[i].toFixed(4) + ' бит/байт'; };\n"
+    "    svg.onclick = e => jump(points[index(e)]);\n"
+    "    box.append(svg);\n"
+    "  }\n"
+    "  async function memory(h, token) {\n"
+    "    const body = $('content'), dumps = dumpList(h);\n"
+    "    if (!dumpAt(h,stream)) stream = dumps[0][0];\n"
+    "    const d = dumpAt(h,stream);\n"
+    "    const run = active, ref = second || run;\n"
+    "    const previous = d.previous_hit || d.base_hit;\n"
+    "    const base = !second && previous && run.byHit.get(keyOf({...h,hit:previous}));\n"
+    "    const reference = base || matched, other = dumpAt(reference,stream);\n"
+    "    const tools = el('div','tools'), select = el('select');\n"
+    "    select.setAttribute('aria-label','Дамп'); select.id = 'stream';\n"
+    "    for (const [name] of dumps) select.add(new Option(name || 'Основной дамп',name));\n"
+    "    select.value = stream;\n"
+    "    select.onchange = () => { stream = select.value; draw(); };\n"
+    "    const attachments = el('label','button push','Выбрать дампы');\n"
+    "    const input = el('input','file'); input.type = 'file'; input.multiple = true; input.id = 'files';\n"
+    "    input.onchange = () => {\n"
+    "      for (const file of input.files) run.local.set(file.name,file);\n"
+    "      draw();\n"
+    "    };\n"
+    "    attachments.title = 'Добавить недостающие файлы для текущего запуска';\n"
+    "    attachments.append(input);\n"
+    "    const save = button('Скачать .bin',null,'primary'); save.id = 'save'; save.disabled = true;\n"
+    "    tools.append(select,attachments,save); body.append(tools);\n"
+    "    const path = el('div','path',d.dump_path || (d.dedup_of ? 'Копия ' + d.dedup_of : ''));\n"
+    "    path.id = 'summary'; body.append(path);\n"
+    "    if (d.dump_error) { body.append(el('div','box pad err',d.dump_error + '  ' + (d.write_error || ''))); return; }\n"
+    "    const metrics = el('div','box metrics');\n"
+    "    function metric(name,value) {\n"
+    "      const cell = el('div'); cell.append(el('div','label',name),el('strong','',value)); metrics.append(cell);\n"
+    "    }\n"
+    "    metric('Снимок',d.dedup_of ? 'Копия' : d.snapshot_kind === 'delta' ? 'Дельта' : 'Полный');\n"
+    "    metric('Байт',fmt(d.captured_len));\n"
+    "    if (d.modified_bytes != null) metric('Изменено',fmt(d.modified_bytes));\n",
+    "    if (d.read_len < d.req_len) metric('Не прочитано',fmt(d.req_len - d.read_len));\n"
+    "    if (Number.isFinite(d.entropy)) metric('Энтропия',d.entropy.toFixed(4));\n"
+    "    graph(metrics,h,stream); body.append(metrics);\n"
+    "    const message = el('div','','Собираю снимок…'); message.id = 'message'; body.append(message);\n"
+    "    let data, prev;\n"
+    "    try { data = await restore(run,d); } catch (e) { message.textContent = e.message; return; }\n"
+    "    if (token !== rendering) return;\n"
+    "    const {bytes,hole} = data;\n"
+    "    message.textContent = '';\n"
+    "    save.disabled = false;\n"
+    "    save.onclick = () => {\n"
+    "      const a = el('a');\n"
+    "      a.href = URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));\n"
+    "      a.download = ('anchor-' + h.anchor + '-' + h.hit + (stream ? '-' + stream : '') + '.bin').replace(/[^\\w.-]/g,'_');\n"
+    "      a.click(); setTimeout(() => URL.revokeObjectURL(a.href),30000);\n"
+    "    };\n"
+    "    if (other && !other.dump_error) {\n"
+    "      try {\n"
+    "        prev = other.sha256 && d.sha256 === other.sha256 && d.captured_len === other.captured_len ?\n"
+    "          {bytes,hole:unreadable(other)} : await restore(ref,other);\n"
+    "      } catch (e) { message.textContent = 'Для сравнения: ' + e.message; }\n"
+    "    }\n"
+    "    if (token !== rendering) return;\n"
+    "    const box = el('div','box'), bar = el('div','bar'), bottom = el('div','row foot');\n"
+    "    const changed = i => !!prev && (i >= prev.bytes.length || bytes[i] !== prev.bytes[i] || hole(i) !== prev.hole(i));\n"
+    "    const pageBytes = 256, offset = el('input'), where = el('span','mono dim');\n"
+    "    const prevPage = button('←',() => render(start - pageBytes),'small');\n"
+    "    const nextPage = button('→',() => render(start + pageBytes),'small');\n"
+    "    prevPage.setAttribute('aria-label','Предыдущие байты'); nextPage.setAttribute('aria-label','Следующие байты');\n"
+    "    const nextChange = button('К отличию',async () => {\n"
+    "      if (bytes === prev.bytes && availability(d) === availability(other)) {\n"
+    "        message.textContent = 'Байты и доступность страниц совпадают.';\n"
+    "        return;\n"
+    "      }\n"
+    "      const origin = cursor;\n"
+    "      nextChange.disabled = true;\n"
+    "      for (let n = 1; n <= bytes.length; n++) {\n"
+    "        if (n % 1048576 === 0) {\n"
+    "          await new Promise(resolve => setTimeout(resolve, 0));\n"
+    "          if (token !== rendering || cursor !== origin) { nextChange.disabled = false; return; }\n"
+    "        }\n"
+    "        const i = (cursor + n) % bytes.length;\n"
+    "        if (changed(i)) { nextChange.disabled = false; render(i, true); return; }\n"
+    "      }\n"
+    "      nextChange.disabled = false;\n"
+    "      message.textContent = bytes.length === prev.bytes.length ? 'Байты и доступность страниц совпадают.' :\n"
+    "        'Совпадает начало. Сравниваемый снимок длиннее на ' + fmt(prev.bytes.length - bytes.length) + ' Б.';\n"
+    "    },'small');\n"
+    "    nextChange.id = 'nextChange'; nextChange.disabled = !prev;\n"
+    "    offset.id = 'offset'; offset.setAttribute('aria-label','Смещение в hex');\n"
+    "    offset.onchange = () => {\n"
+    "      const s = offset.value.trim(), i = parseInt(s,16);\n"
+    "      if (!/^(0x)?[0-9a-f]+$/i.test(s) || i >= bytes.length) { offset.value = '0x' + start.toString(16); return; }\n"
+    "      render(i);\n"
+    "    };\n"
+    "    bar.append(el('strong','mono',d.dump_va),el('span','dim',prev ?\n"
+    "      (second ? 'Сравнение с другим запуском' : 'Сравнение с №' + reference.hit) : 'Содержимое'),\n"
+    "      el('span','push'),prevPage,offset,nextPage,nextChange);\n"
+    "    const scroll = el('div','hex-scroll'), grid = el('div','hexgrid');\n",
+    "    scroll.append(grid); box.append(bar,scroll,bottom); body.append(box);\n"
+    "    bottom.append(where);\n"
+    "    if (prev) bottom.append(el('span','warn','■ Изменено'));\n"
+    "    if (availability(d)) bottom.append(el('span','err','?\? Недоступно'));\n"
+    "    if (d.sha256) { const ok = el('span','push mint','✓ SHA-256'); ok.title = d.sha256; bottom.append(ok); }\n"
+    "    let start = 0, cursor = -1;\n"
+    "    function render(pos, focus = false) {\n"
+    "      start = Math.min(Math.floor((bytes.length - 1) / pageBytes),Math.max(0,Math.floor(pos / pageBytes))) * pageBytes;\n"
+    "      const end = Math.min(start + pageBytes,bytes.length);\n"
+    "      cursor = focus ? pos : start - 1;\n"
+    "      offset.value = '0x' + start.toString(16);\n"
+    "      where.textContent = fmt(start) + '–' + fmt(end - 1) + ' / ' + fmt(bytes.length) + ' Б';\n"
+    "      prevPage.disabled = !start; nextPage.disabled = end >= bytes.length;\n"
+    "      grid.replaceChildren();\n"
+    "      for (let i = start - 16; i < end; i += 16) {\n"
+    "        const header = i < start, line = el('div','hexrow');\n"
+    "        line.append(el('span','off',header ? 'OFFSET' : i.toString(16).padStart(8,'0')));\n"
+    "        let ascii = '';\n"
+    "        for (let j = 0; j < 16; j++) {\n"
+    "          const k = i + j, b = bytes[k], missing = !header && k < end && hole(k);\n"
+    "          const mod = !header && k < end && changed(k);\n"
+    "          const cell = el('span','byte' + (missing ? ' hole' : mod ? ' changed' : ''),\n"
+    "            header ? hex(j) : k >= end ? '' : missing ? '?\?' : hex(b));\n"
+    "          if (!header && k < end) {\n"
+    "            cell.title = '+0x' + k.toString(16) + (mod && k < prev.bytes.length ?\n"
+    "              '  ·  было ' + (prev.hole(k) ? '?\?' : hex(prev.bytes[k])) : '');\n"
+    "            if (focus && k === pos) { cell.style.outline = '1px solid var(--amber)'; cell.id = 'found'; }\n"
+    "            ascii += missing ? '?' : b >= 32 && b <= 126 ? String.fromCharCode(b) : '·';\n"
+    "          }\n"
+    "          line.append(cell);\n"
+    "        }\n"
+    "        line.append(el('span','ascii',header ? 'ASCII' : ascii)); grid.append(line);\n"
+    "      }\n"
+    "    }\n"
+    "    render(0);\n"
+    "    if (d.page_map) {\n"
+    "      const m = d.page_map, n = m.count, bits = atob(m.unreadable);\n"
+    "      const pages = el('details','box pad'), bad = [];\n"
+    "      for (let i = 0; i < n; i++) if (bits.charCodeAt(i >> 3) & (1 << (i & 7))) bad.push(i);\n"
+    "      pages.append(el('summary','','Страницы · недоступно ' + fmt(bad.length) + ' из ' + fmt(n)));\n"
+    "      const arr = [];\n"
+    "      for (let i = 0; i < bad.length; i++) {\n"
+    "        const from = bad[i];\n"
+    "        while (i + 1 < bad.length && bad[i+1] === bad[i] + 1) i++;\n"
+    "        arr.push(from === bad[i] ? String(from) : from + '–' + bad[i]);\n"
+    "      }\n"
+    "      pages.append(el('pre','',arr.length ? 'Номера с нуля · ' + arr.join(', ') : 'Все страницы прочитаны.'));\n"
+    "      body.append(pages);\n"
+    "    }\n"
+    "  }\n"
+    "  $('compareFile').onchange = async e => {\n"
+    "    const file = e.target.files[0]; if (!file) return;\n"
+    "    const id = ++importId;\n"
+    "    try {\n"
+    "      const run = parseRun(await file.text());\n"
+    "      if (id !== importId) return;\n"
+    "      importedName = file.name;\n"
+    "      active = mainRun; second = run; load(selected);\n"
+    "    } catch (error) { info(error.message); }\n"
+    "    e.target.value = '';\n"
+    "  };\n"
+    "  $('swap').onclick = () => { const target = matched; [active,second] = [second,active]; load(target); };\n"
+    "  $('removeCompare').onclick = () => { importId++; active = mainRun; second = null; load(selected); };\n"
+    "  $('back').onclick = () => { page--; list(); };\n"
+    "  $('forward').onclick = () => { page++; list(); };\n"
+    "  $('clear').onclick = () => clear();\n"
+    "  for (const id of ['query','module','thread','kind']) $(id).oninput = () => filter(selected);\n"
+    "  window.addEventListener('keydown', e => {\n",
+    "    if (e.altKey || e.ctrlKey || e.metaKey || /INPUT|SELECT|BUTTON/.test(e.target.tagName)) return;\n"
+    "    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {\n"
+    "      e.preventDefault();\n"
+    "      const next = filtered[filtered.indexOf(selected) + (e.key === 'ArrowUp' ? -1 : 1)];\n"
+    "      if (next) jump(next);\n"
+    "    }\n"
+    "  });\n"
+    "  window.addEventListener('resize',resize);\n"
+    "  load();\n"
+    "});\n"
+    "</script>\n"
+};
+
+static bool write_report_header(int fd)
+{
+    size_t written = 0;
+    for (size_t i = 0; i < G_N_ELEMENTS(report_template); i++) {
+        const char *s = report_template[i];
+        if (!write_all(fd, (const uint8_t *)s, strlen(s), &written)) return false;
+    }
+    return true;
 }
