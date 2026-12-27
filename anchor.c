@@ -16,6 +16,13 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <pthread.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
+#ifdef ANCHOR_WITH_OPENSSL
+#include <dlfcn.h>
+#include <openssl/evp.h>
+#endif
 #ifdef ANCHOR_WITH_ZSTD
 #include <zstd.h>
 #endif
@@ -28,10 +35,11 @@ enum {
     MAX_ANCHORS         = 32,
     MAX_SIG_LEN         = 128,
     MAX_EXPR_DEPTH      = 64,
-    MAX_PEB_MODULES     = 256,
+    MAX_PEB_MODULES     = 1024,
     STACK_TB_INSNS      = 256,
     SOCK_TIMEOUT_MS     = 50,
     CHUNK_SIZE          = (1 << 20),
+    DIRECT_READ_LIMIT   = (64 << 20),
     SUBCHUNK_SIZE       = (1 << 16),
     PAGE_SIZE_FALLBACK  = 4096,
     MAX_STACK_BYTES     = 4096,
@@ -62,10 +70,18 @@ typedef enum {
 
 typedef struct {
     struct qemu_plugin_register *handle;
-    char *name;
+    char *name, *json_field;
     uint64_t mask;
     int shift;
+    unsigned slot;
 } RegEntry;
+
+/* Raw values live for one execution callback only. Aliases share a slot,
+ * so e.g. EAX, AH and AL are all derived from a single register read. */
+typedef struct {
+    uint64_t valid;
+    uint64_t raw[64];
+} RegisterCache;
 
 typedef struct Expr Expr;
 
@@ -74,12 +90,24 @@ typedef struct {
     size_t len;
 } ByteRange;
 
+typedef struct SharedCapture SharedCapture;
+#ifdef ANCHOR_WITH_OPENSSL
+typedef EVP_MD_CTX DigestState;
+#else
+typedef GChecksum DigestState;
+#endif
+
 typedef struct {
     size_t len, read_len;
+    SharedCapture *shared;
     size_t holes_count, holes_bytes;
     ByteRange holes[MAX_RECORDED_HOLES];
     uint8_t *data, *unreadable;
     size_t page_count, first_offset;
+    /* While queued, a single changed chunk may overlay a shared buffer. */
+    GByteArray *patch;
+    size_t patch_offset, verified_prefix;
+    uint64_t compared_to;
 } Capture;
 
 typedef enum { DIFF_OFF, DIFF_RANGES, DIFF_PAGES } DiffMode;
@@ -93,15 +121,17 @@ typedef struct {
 typedef struct {
     uint64_t generation;
     uint64_t count;
+    uint64_t visits;
 } VcpuAttempts;
 
 typedef struct {
     uint64_t candidates, filtered, cond_rejected, cond_eval_errors;
     uint64_t eligible, sampled_out, hits;
     uint64_t read_errors, write_errors, write_retries, partial_reads;
-    uint64_t stored, duplicates, bytes_read, bytes_stored;
-    uint64_t exec_us, processing_us;
+    uint64_t stored, duplicates, bytes_read, bytes_stored, bytes_reused;
+    uint64_t exec_us, processing_us, compact_captures;
     uint64_t boundary_checks, boundary_mismatch, boundary_unreadable;
+    uint64_t expect_checks, expect_mismatch, expect_unreadable;
     uint64_t time_filtered, privilege_filtered, module_filtered, process_filtered;
     uint64_t rva_filtered, pid_filtered, tid_filtered;
     uint64_t unchanged, change_errors, no_frame, save_errors, link_overflow;
@@ -112,10 +142,12 @@ typedef struct {
     uint64_t va, cr3, hit, sample_hit, xxh64;
     size_t len;
     uint8_t *data;
+    SharedCapture *shared;
     char *path, *sha256;
     double entropy;
     uint8_t *unreadable;
     size_t page_count;
+    GList lru;
 } Snapshot;
 
 /* Deduplication, checkpoints and deltas belong to one named stream. */
@@ -126,11 +158,37 @@ typedef struct {
     GHashTable *seen;
     Snapshot prev;
     uint64_t since_full;
+    SharedCapture *latest; /* weak, protected by capture_mutex */
 } DumpStream;
 
+/* A writer job or a history slot owns each reference. The stream never
+ * keeps a buffer alive by itself. Only the serialized writer touches hash. */
+struct SharedCapture {
+    DumpStream *stream;
+    unsigned refs;
+    uint64_t serial;
+    size_t len;
+    uint8_t *data;
+    bool analyzed;
+    uint64_t hash;
+    double entropy;
+    char sha256[65];
+    uint32_t *histogram;
+    DigestState *sha_prefix;
+};
+
 typedef struct {
-    char *basename;
+    uint64_t hash;
+    size_t len;
+    const char *sha256;
+} DumpKey;
+
+typedef struct {
+    DumpKey key;
     uint64_t hit;
+    GHashTable *table;
+    GList lru;
+    char basename[];
 } StoredDump;
 
 typedef struct {
@@ -143,8 +201,9 @@ typedef struct {
 } SavedFrame;
 
 typedef struct {
+    FlowKey key;
     uint64_t value;
-    gint64 used;
+    GList link;
 } ChangeSample;
 
 typedef struct {
@@ -161,17 +220,18 @@ typedef struct AnchorConfig {
     struct AnchorConfig *source, *target;
     GPtrArray *saves;
     GHashTable *frames, *last_values;
+    GQueue change_lru;
     uint64_t pending;
     bool blocked;
     Expr *onchange;
     Expr *watch, *watchlen;
     unsigned watchmode;
     bool watch_thread, watch_options;
-    uint64_t watch_count, watch_min, watch_max, watching, watch_shadow;
+    uint64_t watch_count, watch_min, watch_max, watching, watch_shadow, watch_pages;
     GPtrArray *ranges;
     GMutex watch_mutex;
 
-    bool use_sig, cross_tb;
+    bool use_sig, cross_tb, expect;
     uint8_t sig[MAX_SIG_LEN];
     uint8_t mask[MAX_SIG_LEN];
     size_t sig_len;
@@ -190,18 +250,21 @@ typedef struct AnchorConfig {
     Expr *dumpva, *dumplen, *condition;
     bool dump_regs;
     char **selected_regs;
+    const RegEntry **selected_entries;
     GPtrArray *values;
     size_t stack_bytes;
     unsigned history, history_after, callstack;
     bool pause_on_hit, exit_on_hit;
-    bool needs_context;
+    bool needs_context, checks_modules;
 
     uint64_t max_count, every_n;
     bool every_per_vcpu;
     double after_sec;
 
-    uint64_t match_attempt, generation;
-    struct qemu_plugin_scoreboard *vcpu_attempt;
+    uint64_t generation;
+    bool simple_stride;
+    uint64_t stride_selected;
+    struct qemu_plugin_scoreboard *vcpu_attempt, *exhausted;
     AnchorStats stats;
     DumpStream primary;
     GPtrArray *dumps;
@@ -228,9 +291,23 @@ typedef struct WriteJob {
 } WriteJob;
 
 typedef struct {
+    int bits;
+    uint64_t peb, head, first, last, image_base;
+} PebRoot;
+
+typedef struct {
+    uint64_t cr3;
+    PebRoot roots[2];
+    unsigned count;
+} PebKey;
+
+typedef struct {
+    RegisterCache *regs;
+    bool identified, resolved;
+    PebKey peb;
     uint64_t rip, cr3, base, rva, image_base, pid, tid, walks;
     uint32_t module_size;
-    char *module, *process;
+    const char *module, *process, *module_folded, *process_folded;
     FlowKey key;
     SavedFrame *input;
     bool had_sample;
@@ -240,8 +317,7 @@ typedef struct {
 } GuestContext;
 
 typedef struct {
-    uint32_t anchor_id;
-    bool verify_sig;
+    uint32_t matches, verify;
     uint64_t insn_vaddr;
     uint64_t tb_vaddr;
     uint8_t bytes[16];
@@ -263,9 +339,17 @@ typedef struct {
 } PebWalkConfig;
 
 typedef struct {
-    uint64_t base;
+    uint64_t next, base, name_addr;
+    uint32_t size, lengths;
+} LoaderNode;
+
+typedef struct {
+    uint64_t base, entry, predecessor, successor;
     uint32_t size;
-    char *name;
+    int bits;
+    char *name, *folded;
+    uint16_t name_len;
+    uint8_t raw_name[];
 } PebModuleEntry;
 
 static AnchorConfig anchors[MAX_ANCHORS];
@@ -274,11 +358,15 @@ static uint32_t active_anchors;
 static uint32_t signature_anchors, configured_anchors;
 static uint32_t linked_targets;
 static uint32_t armed_watches;
+static uint32_t watch_by_page[64];
+static uint64_t watched_min, watched_max;
+static GMutex watch_index_mutex;
 static unsigned watch_types;
 static GMutex flow_mutex;
-static uint32_t by_first_byte[256];
+static uint32_t by_first_byte[256], by_second_byte[256];
 static uint32_t by_address[256];
 static bool system_emulation;
+static uint64_t guest_max_addr = UINT64_MAX;
 
 _Static_assert(MAX_ANCHORS <= 32, "anchor masks require at most 32 entries");
 
@@ -314,6 +402,9 @@ static gint64 start_us;
 static gint sock_err_logged = 0;
 
 static bool dedup_enabled = true;
+static uint64_t dedup_limit = 65536;
+static uint64_t dedup_entries, dedup_evictions;
+static GQueue dedup_lru = G_QUEUE_INIT;
 static bool opt_entropy = false;
 static bool opt_sha256 = false;
 static bool opt_fsync_every = false;
@@ -339,23 +430,14 @@ static GMutex reg_init_mutex;
 static gint regs_initialized = 0;
 static GPtrArray *dump_reg_list = NULL;
 static GHashTable *reg_by_name = NULL;
+static const RegEntry *reg_cs, *reg_cr0, *reg_cr3, *reg_rsp, *reg_fp;
+static const RegEntry *reg_gs, *reg_kernel_gs, *reg_fs;
 
 static GMutex callsite_mutex;
 static GHashTable *callsite_pool = NULL;
 
 static uint64_t history_bytes;
 static GQueue history_lru = G_QUEUE_INIT;
-
-typedef struct {
-    int bits;
-    uint64_t peb, head, first, last, image_base;
-} PebRoot;
-
-typedef struct {
-    uint64_t cr3;
-    PebRoot roots[2];
-    unsigned count;
-} PebKey;
 
 typedef struct {
     PebKey key;
@@ -376,6 +458,8 @@ static gint writer_running = 0;
 static gint writer_inflight = 0;
 static uint64_t writer_bytes, writer_peak_bytes;
 static GMutex submit_mutex;
+static GMutex capture_mutex;
+static uint64_t capture_serial;
 
 static inline uint64_t rotl64(uint64_t value, unsigned int shift)
 {
@@ -492,6 +576,41 @@ static void append_json_escaped(GString *str, const char *s)
     }
 }
 
+static void json_hex_u64(GString *json, uint64_t value)
+{
+    static const char hex[] = "0123456789abcdef";
+    char buffer[20], *p = buffer + sizeof(buffer);
+    *--p = '"';
+    do {
+        *--p = hex[value & 15];
+        value >>= 4;
+    } while (value);
+    *--p = 'x';
+    *--p = '0';
+    *--p = '"';
+    g_string_append_len(json, p, buffer + sizeof(buffer) - p);
+}
+
+static bool write_parts(int fd, struct iovec *parts, int count)
+{
+    while (count) {
+        ssize_t n = writev(fd, parts, count);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { if (!n) errno = EIO; return false; }
+        size_t consumed = (size_t)n;
+        while (count && consumed >= parts->iov_len) {
+            consumed -= parts->iov_len;
+            parts++;
+            count--;
+        }
+        if (count) {
+            parts->iov_base = (char *)parts->iov_base + consumed;
+            parts->iov_len -= consumed;
+        }
+    }
+    return true;
+}
+
 static void report_line(const char *json);
 
 static void log_json_line(const char *json_str)
@@ -503,20 +622,7 @@ static void log_json_line(const char *json_str)
         /* One write per line in the usual case, including across a user-mode
          * fork where the processes share an open file description. */
         struct iovec parts[] = { { (void *)json_str, strlen(json_str) }, { (void *)"\n", 1 } };
-        unsigned i = 0;
-        while (i < G_N_ELEMENTS(parts)) {
-            ssize_t n = writev(log_fd, parts + i, (int)G_N_ELEMENTS(parts) - (int)i);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { if (!n) errno = EIO; break; }
-            size_t consumed = (size_t)n;
-            while (i < G_N_ELEMENTS(parts) && consumed >= parts[i].iov_len)
-                consumed -= parts[i++].iov_len;
-            if (i < G_N_ELEMENTS(parts)) {
-                parts[i].iov_base = (char *)parts[i].iov_base + consumed;
-                parts[i].iov_len -= consumed;
-            }
-        }
-        if (i < G_N_ELEMENTS(parts) && !reported_error) {
+        if (!write_parts(log_fd, parts, G_N_ELEMENTS(parts)) && !reported_error) {
             fprintf(stderr, "[anchor] Cannot write log %s: %s\n", log_path, strerror(errno));
             reported_error = true;
         }
@@ -527,9 +633,16 @@ static void log_json_line(const char *json_str)
     g_mutex_unlock(&log_mutex);
 }
 
+static void json_string_start(GString *json, const char *key)
+{
+    g_string_append(json, ",\"");
+    g_string_append(json, key);
+    g_string_append(json, "\":\"");
+}
+
 static void json_string(GString *json, const char *key, const char *value)
 {
-    g_string_append_printf(json, ",\"%s\":\"", key);
+    json_string_start(json, key);
     append_json_escaped(json, value);
     g_string_append_c(json, '"');
 }
@@ -582,17 +695,24 @@ fail:
 static void report_line(const char *json)
 {
     if (report_failed) return;
-    g_autoptr(GString) line = g_string_new("<script type=\"application/json\" data-anchor>");
-    for (const char *p = json; ; ) {
-        const char *end = strchr(p, '<');
-        if (!end) { g_string_append(line, p); break; }
-        g_string_append_len(line, p, end - p);
-        g_string_append(line, "\\u003c");
-        p = end + 1;
+    static const char open[] = "<script type=\"application/json\" data-anchor>";
+    static const char close[] = "</script>\n";
+    g_autoptr(GString) escaped = NULL;
+    const char *p = json;
+    for (const char *end; (end = strchr(p, '<')); p = end + 1) {
+        if (!escaped) escaped = g_string_new(NULL);
+        g_string_append_len(escaped, p, end - p);
+        g_string_append(escaped, "\\u003c");
     }
-    g_string_append(line, "</script>\n");
-    size_t written = 0;
-    if (!write_all(report_fd, (const uint8_t *)line->str, line->len, &written)) {
+    if (escaped) {
+        g_string_append(escaped, p);
+        json = escaped->str;
+    }
+    struct iovec parts[] = {
+        { (void *)open, sizeof(open) - 1 }, { (void *)json, strlen(json) },
+        { (void *)close, sizeof(close) - 1 }
+    };
+    if (!write_parts(report_fd, parts, G_N_ELEMENTS(parts))) {
         fprintf(stderr, "[anchor] Cannot write report %s: %s\n", report_path, g_strerror(errno));
         report_failed = true;
     }
@@ -612,10 +732,16 @@ static bool embed_dump(const char *name, const uint8_t *data, GArray *spans, siz
         ByteRange r = g_array_index(spans, ByteRange, i);
         for (size_t rel = 0; rel < r.len; ) {
             size_t len = MIN(r.len - rel, (size_t)(192 << 10));
-            g_autofree char *b64 = g_base64_encode(data + r.off + rel, len);
             g_autoptr(GString) row = g_string_new("{\"event\":\"snapshot_data\"");
             json_string(row, "file", name);
-            g_string_append_printf(row, ",\"offset\":%zu,\"data\":\"%s\"}", pos, b64);
+            g_string_append_printf(row, ",\"offset\":%zu,\"data\":\"", pos);
+            size_t start = row->len;
+            g_string_set_size(row, start + ((len + 2) / 3) * 4);
+            int state = 0, save = 0;
+            size_t n = g_base64_encode_step(data + r.off + rel, len, FALSE,
+                                            row->str + start, &state, &save);
+            g_base64_encode_close(FALSE, row->str + start + n, &state, &save);
+            g_string_append(row, "\"}");
             g_mutex_lock(&log_mutex);
             report_line(row->str);
             bool ok = !report_failed;
@@ -632,6 +758,19 @@ static bool embed_dump(const char *name, const uint8_t *data, GArray *spans, siz
 /* Emit a single stream, including for non-contiguous delta ranges. */
 static bool compress_ranges(int fd, const uint8_t *data, const GArray *ranges, size_t *written)
 {
+    /* A single small delta fits in one bounded output buffer. This avoids
+     * allocating a full streaming window for a few bytes or a single page. */
+    if (ranges->len == 1) {
+        ByteRange r = g_array_index(ranges, ByteRange, 0);
+        if (r.len <= SUBCHUNK_SIZE) {
+            size_t bound = ZSTD_compressBound(r.len);
+            g_autofree uint8_t *out = g_try_malloc(bound);
+            if (!out) { errno = ENOMEM; return false; }
+            size_t n = ZSTD_compress(out, bound, data + r.off, r.len, zstd_level);
+            if (ZSTD_isError(n)) { errno = EIO; return false; }
+            return write_all(fd, out, n, written);
+        }
+    }
     ZSTD_CStream *stream = ZSTD_createCStream();
     if (!stream) { errno = ENOMEM; return false; }
     size_t capacity = ZSTD_CStreamOutSize();
@@ -639,6 +778,11 @@ static bool compress_ranges(int fd, const uint8_t *data, const GArray *ranges, s
     bool ok = false;
     if (!tmp) { errno = ENOMEM; goto done; }
     if (ZSTD_isError(ZSTD_initCStream(stream, zstd_level))) { errno = EIO; goto done; }
+#if ZSTD_VERSION_NUMBER >= 10400
+    size_t payload = 0;
+    for (guint i = 0; i < ranges->len; i++) payload += g_array_index(ranges, ByteRange, i).len;
+    if (ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(stream, payload))) { errno = EIO; goto done; }
+#endif
     for (guint i = 0; i < ranges->len; i++) {
         ByteRange r = g_array_index(ranges, ByteRange, i);
         ZSTD_inBuffer in = { data + r.off, r.len, 0 };
@@ -695,11 +839,48 @@ static bool write_snapshot(const WriteJob *job, const GArray *ranges, bool sync,
     return true;
 }
 
+static guint dump_key_hash(gconstpointer ptr)
+{
+    const DumpKey *key = ptr;
+    return (guint)(key->hash ^ (key->hash >> 32) ^ key->len);
+}
+
+static gboolean same_dump_key(gconstpointer lhs, gconstpointer rhs)
+{
+    const DumpKey *a = lhs, *b = rhs;
+    return a->hash == b->hash && a->len == b->len && !g_strcmp0(a->sha256, b->sha256);
+}
+
+/* Only the writer or a synchronous submitter with a drained queue mutates
+ * the index. The global LRU limits the total across all named streams. */
 static void free_stored_dump(gpointer data)
 {
     StoredDump *entry = data;
-    g_free(entry->basename);
+    g_queue_unlink(&dedup_lru, &entry->lru);
+    __atomic_store_n(&dedup_entries, dedup_lru.length, __ATOMIC_RELAXED);
     g_free(entry);
+}
+
+static void index_dump(GHashTable *table, const DumpKey *key, const char *basename, uint64_t hit)
+{
+    if (dedup_limit && dedup_lru.length >= dedup_limit) {
+        StoredDump *oldest = g_queue_peek_head(&dedup_lru);
+        g_hash_table_remove(oldest->table, &oldest->key);
+        STAT_ADD(dedup_evictions, 1);
+    }
+    size_t n = strlen(basename) + 1;
+    size_t digest_len = key->sha256 ? strlen(key->sha256) + 1 : 0;
+    StoredDump *entry = g_malloc(sizeof(*entry) + n + digest_len);
+    *entry = (StoredDump){ .key = *key, .hit = hit, .table = table };
+    memcpy(entry->basename, basename, n);
+    if (digest_len) {
+        memcpy(entry->basename + n, key->sha256, digest_len);
+        entry->key.sha256 = entry->basename + n;
+    }
+    entry->lru.data = entry;
+    g_queue_push_tail_link(&dedup_lru, &entry->lru);
+    g_hash_table_replace(table, &entry->key, entry);
+    __atomic_store_n(&dedup_entries, dedup_lru.length, __ATOMIC_RELAXED);
 }
 
 static void finish_dump(WriteJob *job, bool force_sync);
@@ -860,7 +1041,7 @@ static bool parse_sig_hex(
 {
     size_t len = strlen(hex);
     if (len == 0 || (len % 2) != 0 || (len / 2) > MAX_SIG_LEN) {
-        fprintf(stderr, "[anchor] sig must be non-empty even-length hex (max %d bytes)\n",
+        fprintf(stderr, "[anchor] pattern must be non-empty even-length hex (max %d bytes)\n",
                 MAX_SIG_LEN);
         return false;
     }
@@ -873,7 +1054,7 @@ static bool parse_sig_hex(
             mask[i] = 0x00;
         } else if (c1 == '?' || c2 == '?') {
             fprintf(stderr,
-                    "[anchor] wildcard masks in sig=%s must be specified as byte pairs '?" "?'\n",
+                    "[anchor] wildcard masks in %s must be specified as byte pairs '?" "?'\n",
                     hex);
             return false;
         } else if (isxdigit((unsigned char)c1) && isxdigit((unsigned char)c2)) {
@@ -914,6 +1095,7 @@ static void free_reg_entry(gpointer data)
     RegEntry *re = (RegEntry *)data;
     if (!re) return;
     g_free(re->name);
+    g_free(re->json_field);
     g_free(re);
 }
 
@@ -943,17 +1125,30 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata)
                 re->handle = desc->handle;
                 re->name = g_ascii_strdown(desc->name, -1);
                 re->mask = UINT64_MAX;
+                re->slot = i;
                 if (g_hash_table_contains(reg_by_name, re->name)) {
                     free_reg_entry(re);
                     continue;
                 }
                 if (!should_skip_reg_in_dump(re->name)) {
+                    GString *field = g_string_new(",\"");
+                    append_json_escaped(field, re->name);
+                    g_string_append(field, "\":");
+                    re->json_field = g_string_free(field, FALSE);
                     g_ptr_array_add(dump_reg_list, re);
                 }
                 g_hash_table_insert(reg_by_name, re->name, re);
             }
             add_register_aliases();
         }
+        reg_cs = g_hash_table_lookup(reg_by_name, "cs");
+        reg_cr0 = g_hash_table_lookup(reg_by_name, "cr0");
+        reg_cr3 = g_hash_table_lookup(reg_by_name, "cr3");
+        reg_rsp = g_hash_table_lookup(reg_by_name, "rsp");
+        reg_fp = g_hash_table_lookup(reg_by_name, peb_cfg.guest_bits == 32 ? "ebp" : "rbp");
+        reg_gs = g_hash_table_lookup(reg_by_name, "gs_base");
+        reg_kernel_gs = g_hash_table_lookup(reg_by_name, "k_gs_base");
+        reg_fs = g_hash_table_lookup(reg_by_name, "fs_base");
         check_anchor_registers();
         g_atomic_int_set(&regs_initialized, 1);
     }
@@ -1020,6 +1215,7 @@ static void add_register_aliases(void)
         if (!narrow || g_hash_table_contains(reg_by_name, map->parent)) continue;
         RegEntry *wide = g_new0(RegEntry, 1);
         wide->handle = narrow->handle;
+        wide->slot = narrow->slot;
         wide->name = g_strdup(map->parent);
         wide->mask = UINT32_MAX;
         g_hash_table_insert(reg_by_name, wide->name, wide);
@@ -1035,6 +1231,7 @@ static void add_register_aliases(void)
         if (!parent) continue;
         RegEntry *alias = g_new0(RegEntry, 1);
         alias->handle = parent->handle;
+        alias->slot = parent->slot;
         alias->name = g_strdup(map->alias);
         alias->mask = map->mask;
         alias->shift = map->shift;
@@ -1076,23 +1273,27 @@ static GByteArray *get_scratch_buffer(void)
     return buf;
 }
 
-static bool read_reg_entry_u64(const RegEntry *entry, uint64_t *result)
+static bool read_reg(const RegEntry *entry, RegisterCache *cache, uint64_t *result)
 {
-    GByteArray *buf = get_scratch_buffer();
-    if (!qemu_plugin_read_register(entry->handle, buf) || !buf->len || buf->len > 8) {
-        return false;
-    }
+    if (!entry) return false;
+    uint64_t bit = cache && entry->slot < G_N_ELEMENTS(cache->raw) ?
+                   UINT64_C(1) << entry->slot : 0;
     uint64_t value = 0;
-    memcpy(&value, buf->data, buf->len);
-    *result = (GUINT64_FROM_LE(value) >> entry->shift) & entry->mask;
+    if (bit && (cache->valid & bit)) {
+        value = cache->raw[entry->slot];
+    } else {
+        GByteArray *buf = get_scratch_buffer();
+        if (!qemu_plugin_read_register(entry->handle, buf) || !buf->len || buf->len > 8)
+            return false;
+        memcpy(&value, buf->data, buf->len);
+        value = GUINT64_FROM_LE(value);
+        if (bit) {
+            cache->raw[entry->slot] = value;
+            cache->valid |= bit;
+        }
+    }
+    *result = (value >> entry->shift) & entry->mask;
     return true;
-}
-
-static bool read_reg_u64(const char *name, uint64_t val_out[1])
-{
-    if (!g_atomic_int_get(&regs_initialized)) return false;
-    RegEntry *entry = g_hash_table_lookup(reg_by_name, name);
-    return entry && read_reg_entry_u64(entry, val_out);
 }
 
 static bool is_wrapped_in_brackets(const char *s, size_t len, char open_c, char close_c)
@@ -1158,6 +1359,7 @@ struct Expr {
     ExprOp op;
     uint64_t value;
     char *reg;
+    const RegEntry *entry;
     Expr *left;
     Expr *right;
 };
@@ -1196,10 +1398,13 @@ static void check_register(int id, const char *reg)
     fprintf(stderr, "[anchor] warn: anchor #%d register '%s' unavailable on this vCPU\n", id, reg);
 }
 
-static void check_expr_registers(int id, const Expr *expr)
+static void check_expr_registers(int id, Expr *expr)
 {
     if (!expr) return;
-    if (expr->op == EX_REG) check_register(id, expr->reg);
+    if (expr->op == EX_REG) {
+        check_register(id, expr->reg);
+        expr->entry = g_hash_table_lookup(reg_by_name, expr->reg);
+    }
     check_expr_registers(id, expr->left);
     check_expr_registers(id, expr->right);
 }
@@ -1207,7 +1412,7 @@ static void check_expr_registers(int id, const Expr *expr)
 static void check_anchor_registers(void)
 {
     for (int i = 0; i < num_anchors; i++) {
-        const AnchorConfig *ac = &anchors[i];
+        AnchorConfig *ac = &anchors[i];
         check_expr_registers(i, ac->condition);
         check_expr_registers(i, ac->onchange);
         check_expr_registers(i, ac->watch);
@@ -1227,8 +1432,13 @@ static void check_anchor_registers(void)
             check_expr_registers(i, d->address);
             check_expr_registers(i, d->length);
         }
-        for (size_t j = 0; ac->selected_regs && ac->selected_regs[j]; j++)
-            check_register(i, ac->selected_regs[j]);
+        if (ac->selected_regs) {
+            ac->selected_entries = g_new(const RegEntry *, g_strv_length(ac->selected_regs));
+            for (size_t j = 0; ac->selected_regs[j]; j++) {
+                check_register(i, ac->selected_regs[j]);
+                ac->selected_entries[j] = g_hash_table_lookup(reg_by_name, ac->selected_regs[j]);
+            }
+        }
     }
 }
 
@@ -1408,14 +1618,24 @@ static bool compile_expr(int anchor_id, const char *key, const char *text, Expr 
     return true;
 }
 
+static uint64_t load_le(const uint8_t *p, size_t width)
+{
+    uint64_t value = 0;
+    memcpy(&value, p, width);
+    return GUINT64_FROM_LE(value);
+}
+
+static bool guest_range_valid(uint64_t addr, uint64_t len)
+{
+    return len && addr <= guest_max_addr && len - 1 <= guest_max_addr - addr;
+}
+
 static bool read_guest_value(uint64_t addr, size_t width, uint64_t *result)
 {
     GByteArray *buf = get_scratch_buffer();
-    if (addr > UINT64_MAX - (width - 1) || !qemu_plugin_read_memory_vaddr(addr, buf, width) ||
+    if (!guest_range_valid(addr, width) || !qemu_plugin_read_memory_vaddr(addr, buf, width) ||
         buf->len < width) return false;
-    uint64_t value = 0;
-    memcpy(&value, buf->data, width);
-    *result = GUINT64_FROM_LE(value);
+    *result = load_le(buf->data, width);
     return true;
 }
 
@@ -1436,7 +1656,7 @@ static bool eval_expr(const Expr *expr, const GuestContext *ctx, uint64_t *resul
     case EX_TID: *result = ctx->tid; return ctx->tid != 0;
     default: break;
     }
-    if (expr->op == EX_REG) return read_reg_u64(expr->reg, result);
+    if (expr->op == EX_REG) return read_reg(expr->entry, ctx->regs, result);
 
     uint64_t left = 0, right = 0;
     bool valid = eval_expr(expr->left, ctx, &left);
@@ -1476,15 +1696,16 @@ static void free_peb_module_entry(gpointer data)
     PebModuleEntry *m = (PebModuleEntry *)data;
     if (!m) return;
     g_free(m->name);
+    g_free(m->folded);
     g_free(m);
 }
 
-static bool is_user_mode(void)
+static bool is_user_mode(RegisterCache *regs)
 {
     if (!system_emulation) return true;
     uint64_t selector, control;
-    return read_reg_u64("cs", &selector) && (selector & 3) == 3 &&
-           read_reg_u64("cr0", &control) && (control & 1);
+    return read_reg(reg_cs, regs, &selector) && (selector & 3) == 3 &&
+           read_reg(reg_cr0, regs, &control) && (control & 1);
 }
 
 static bool is_valid_peb_ptr_bits(uint64_t addr, int bits)
@@ -1500,34 +1721,53 @@ static bool is_valid_peb_ptr_bits(uint64_t addr, int bits)
 
 static bool read_guest_ptr_bits(uint64_t addr, int bits, uint64_t *result)
 {
-    return read_guest_value(addr, bits == 32 ? 4 : 8, result);
+    size_t width = bits == 32 ? 4 : 8;
+    return is_valid_peb_ptr_bits(addr + width - 1, bits) && read_guest_value(addr, width, result);
 }
 
-static bool read_guest_u32(uint64_t addr, uint32_t *result)
+/* The standard TEB/PEB layouts contain adjacent pairs of pointers. Keep
+ * a field-by-field fallback for split pages and custom layouts. */
+static void read_pointer_pair(uint64_t addr, int bits, uint64_t *first, uint64_t *second)
 {
-    uint64_t value;
-    if (!read_guest_value(addr, 4, &value)) return false;
-    *result = (uint32_t)value;
-    return true;
-}
-
-static const PebModuleEntry *lookup_module_in_array(GPtrArray *mods, uint64_t va)
-{
-    if (!mods) return NULL;
-    for (guint i = 0; i < mods->len; i++) {
-        const PebModuleEntry *m = g_ptr_array_index(mods, i);
-        if (va >= m->base && va < (m->base + m->size)) {
-            return m;
-        }
+    size_t width = bits == 32 ? 4 : 8;
+    GByteArray *buf = get_scratch_buffer();
+    if (is_valid_peb_ptr_bits(addr + 2 * width - 1, bits) &&
+        qemu_plugin_read_memory_vaddr(addr, buf, 2 * width) && buf->len >= 2 * width) {
+        *first = load_le(buf->data, width);
+        *second = load_le(buf->data + width, width);
+    } else {
+        read_guest_ptr_bits(addr, bits, first);
+        read_guest_ptr_bits(addr + width, bits, second);
     }
-    return NULL;
+}
+
+/* The immutable address index is also used to annotate up to 4096 PCs per
+ * history. Keep non-overlapping intervals sorted by base, even for WOW64. */
+static guint module_position(const GPtrArray *mods, uint64_t va)
+{
+    guint lo = 0, hi = mods->len;
+    while (lo < hi) {
+        guint mid = lo + (hi - lo) / 2;
+        const PebModuleEntry *m = g_ptr_array_index(mods, mid);
+        if (m->base <= va) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static const PebModuleEntry *lookup_module_in_array(const GPtrArray *mods, uint64_t va)
+{
+    guint pos = mods ? module_position(mods, va) : 0;
+    if (!pos) return NULL;
+    const PebModuleEntry *m = g_ptr_array_index(mods, pos - 1);
+    return va - m->base < m->size ? m : NULL;
 }
 
 /* Read the changing parts of the TEB on every hit. A cached list of DLLs
  * belongs to a process, whereas ClientId.UniqueThread belongs to one TEB. */
-static bool read_peb_root(const char *segment, int bits, PebRoot *root, GuestContext *ctx)
+static bool read_peb_root(const RegEntry *segment, int bits, PebRoot *root, GuestContext *ctx)
 {
-    uint64_t teb, peb, ldr, first;
+    uint64_t teb, peb, ldr = 0, image = 0;
     bool native = bits == peb_cfg.guest_bits;
     uint64_t peb_off = native ? peb_cfg.teb_peb_off : 0x30;
     uint64_t ldr_off = native ? peb_cfg.peb_ldr_off : 0x0c;
@@ -1535,85 +1775,157 @@ static bool read_peb_root(const char *segment, int bits, PebRoot *root, GuestCon
     uint64_t id_off = native ? peb_cfg.teb_client_id_off : 0x20;
     uint64_t image_off = native ? peb_cfg.peb_image_off : 0x08;
     uint64_t width = bits == 32 ? 4 : 8;
-    if (!read_reg_u64(segment, &teb) || !is_valid_peb_ptr_bits(teb, bits) ||
-        !read_guest_ptr_bits(teb + peb_off, bits, &peb) || !is_valid_peb_ptr_bits(peb, bits) ||
-        !read_guest_ptr_bits(peb + ldr_off, bits, &ldr) || !is_valid_peb_ptr_bits(ldr, bits) ||
-        !read_guest_ptr_bits(ldr + list_off, bits, &first) || !is_valid_peb_ptr_bits(first, bits))
+    if (!read_reg(segment, ctx->regs, &teb) || !is_valid_peb_ptr_bits(teb, bits) ||
+        !read_guest_ptr_bits(teb + peb_off, bits, &peb) || !is_valid_peb_ptr_bits(peb, bits))
         return false;
 
-    *root = (PebRoot){ .bits = bits, .peb = peb, .head = ldr + list_off, .first = first };
-    read_guest_ptr_bits(root->head + width, bits, &root->last);
-    read_guest_ptr_bits(peb + image_off, bits, &root->image_base);
-    if (!is_valid_peb_ptr_bits(root->image_base, bits)) root->image_base = 0;
-    uint64_t pid = 0, tid = 0;
-    if (!ctx->pid && read_guest_ptr_bits(teb + id_off, bits, &pid) && pid && pid <= UINT32_MAX)
-        ctx->pid = pid;
-    if (!ctx->tid && read_guest_ptr_bits(teb + id_off + width, bits, &tid) && tid && tid <= UINT32_MAX)
-        ctx->tid = tid;
+    /* ClientId belongs to the TEB. The loader can still be initializing or
+     * tearing down while these IDs and ImageBaseAddress are already valid. */
+    if (!ctx->pid && !ctx->tid) {
+        uint64_t pid = 0, tid = 0;
+        read_pointer_pair(teb + id_off, bits, &pid, &tid);
+        if (pid <= UINT32_MAX) ctx->pid = pid;
+        if (tid <= UINT32_MAX) ctx->tid = tid;
+    }
+    if (image_off + width == ldr_off) {
+        read_pointer_pair(peb + image_off, bits, &image, &ldr);
+    } else {
+        read_guest_ptr_bits(peb + image_off, bits, &image);
+        read_guest_ptr_bits(peb + ldr_off, bits, &ldr);
+    }
+    if (!is_valid_peb_ptr_bits(image, bits)) image = 0;
+    if (!ctx->image_base) ctx->image_base = image;
+    if (!is_valid_peb_ptr_bits(ldr, bits) || !is_valid_peb_ptr_bits(ldr + list_off, bits))
+        return false;
+    *root = (PebRoot){ .bits = bits, .peb = peb, .head = ldr + list_off, .image_base = image };
+    read_pointer_pair(root->head, bits, &root->first, &root->last);
+    return is_valid_peb_ptr_bits(root->first, bits);
+}
+
+/* Read a normal loader entry in a single guest access. Never allocate a
+ * large scratch buffer just because the user supplied sparse offsets. */
+static bool read_loader_node(uint64_t entry, int bits, LoaderNode *node)
+{
+    bool native = bits == peb_cfg.guest_bits;
+    size_t width = bits == 32 ? 4 : 8;
+    uint64_t base = native ? peb_cfg.ldr_base_off : 0x18;
+    uint64_t size = native ? peb_cfg.ldr_size_off : 0x20;
+    uint64_t name = native ? peb_cfg.ldr_name_off : 0x2c;
+    uint64_t len = MAX(MAX(base + width, size + 4), name + 2 * width);
+    if (!is_valid_peb_ptr_bits(entry, bits) || !is_valid_peb_ptr_bits(entry + len - 1, bits))
+        return false;
+    GByteArray *buf = get_scratch_buffer();
+    if (len <= 256 && qemu_plugin_read_memory_vaddr(entry, buf, len) && buf->len >= len) {
+        node->next = load_le(buf->data, width);
+        node->base = load_le(buf->data + base, width);
+        node->size = (uint32_t)load_le(buf->data + size, 4);
+        node->lengths = (uint32_t)load_le(buf->data + name, 4);
+        node->name_addr = load_le(buf->data + name + width, width);
+        return true;
+    }
+    uint64_t value;
+    if (!read_guest_ptr_bits(entry, bits, &node->next) ||
+        !read_guest_ptr_bits(entry + base, bits, &node->base) ||
+        !read_guest_value(entry + size, 4, &value)) return false;
+    node->size = (uint32_t)value;
+    node->lengths = read_guest_value(entry + name, 4, &value) ? (uint32_t)value : 0;
+    if (!read_guest_ptr_bits(entry + name + width, bits, &node->name_addr)) node->name_addr = 0;
     return true;
+}
+
+static const uint8_t *read_loader_name(const LoaderNode *node, int bits)
+{
+    uint16_t len = (uint16_t)node->lengths;
+    if (!len || (len & 1) || len > 512 || len > node->lengths >> 16 ||
+        !is_valid_peb_ptr_bits(node->name_addr, bits) ||
+        !is_valid_peb_ptr_bits(node->name_addr + len - 1, bits)) return NULL;
+    GByteArray *buf = get_scratch_buffer();
+    if (!qemu_plugin_read_memory_vaddr(node->name_addr, buf, len) || buf->len < len) return NULL;
+    return buf->data;
+}
+
+static void add_loader_module(GPtrArray *mods, int bits, uint64_t link, uint64_t entry,
+                              const LoaderNode *node)
+{
+    if (!is_valid_peb_ptr_bits(node->base, bits) || !node->size ||
+        !is_valid_peb_ptr_bits(node->base + node->size - 1, bits)) return;
+    guint pos = module_position(mods, node->base);
+    if (pos) {
+        const PebModuleEntry *prev = g_ptr_array_index(mods, pos - 1);
+        if (node->base - prev->base < prev->size) return;
+    }
+    if (pos < mods->len) {
+        const PebModuleEntry *next = g_ptr_array_index(mods, pos);
+        if (node->base + node->size > next->base) return;
+    }
+    const uint8_t *raw = read_loader_name(node, bits);
+    if (!raw) return;
+    /* UNICODE_STRING is length-delimited. Reject an embedded NUL or a
+     * truncated surrogate instead of matching a valid-looking prefix. */
+    uint16_t len = (uint16_t)node->lengths;
+    gunichar2 wide[256];
+    memcpy(wide, raw, len);
+    for (unsigned i = 0; i < len / 2; i++) wide[i] = GUINT16_FROM_LE(wide[i]);
+    glong consumed = 0;
+    g_autofree char *name = g_utf16_to_utf8(wide, len / 2, &consumed, NULL, NULL);
+    if (!name || consumed != len / 2) return;
+    PebModuleEntry *m = g_malloc(sizeof(*m) + len);
+    *m = (PebModuleEntry){ .base = node->base, .size = node->size, .bits = bits,
+        .entry = entry, .predecessor = link, .successor = node->next,
+        .name_len = len, .name = g_steal_pointer(&name) };
+    memcpy(m->raw_name, raw, len);
+    m->folded = g_utf8_casefold(m->name, -1);
+    g_ptr_array_insert(mods, (gint)pos, m);
 }
 
 static void walk_loader_list(const PebRoot *root, GPtrArray *mods)
 {
-    int bits = root->bits;
-    bool native = bits == peb_cfg.guest_bits;
-    uint64_t ldr_base_off = native ? peb_cfg.ldr_base_off : 0x18;
-    uint64_t ldr_size_off = native ? peb_cfg.ldr_size_off : 0x20;
-    uint64_t ldr_name_off = native ? peb_cfg.ldr_name_off : 0x2c;
-    uint64_t list_head = root->head;
-    uint64_t flink = root->first;
-
-    for (int i = 0; i < MAX_PEB_MODULES && flink != list_head; i++) {
-        if (!is_valid_peb_ptr_bits(flink, bits)) {
-            break;
-        }
-        uint64_t entry = flink;
-        uint64_t dll_base = 0;
-        uint32_t size_of_image = 0;
-
-        if (!read_guest_ptr_bits(entry + ldr_base_off, bits, &dll_base) ||
-            !read_guest_u32(entry + ldr_size_off, &size_of_image)) {
-            break;
-        }
-
-        if (is_valid_peb_ptr_bits(dll_base, bits) &&
-            size_of_image > 0 &&
-            !lookup_module_in_array(mods, dll_base)) {
-
-            uint32_t lengths;
-            uint64_t name_buf_ptr = 0;
-            size_t buf_ptr_off = (bits == 32) ? 4 : 8;
-
-            if (!read_guest_u32(entry + ldr_name_off, &lengths)) lengths = 0;
-            uint16_t name_len = (uint16_t)lengths, max_len = (uint16_t)(lengths >> 16);
-            if (name_len > 0 && (name_len % 2) == 0 &&
-                max_len >= name_len && name_len <= 512 &&
-                read_guest_ptr_bits(entry + ldr_name_off + buf_ptr_off, bits, &name_buf_ptr) &&
-                is_valid_peb_ptr_bits(name_buf_ptr, bits)) {
-
-                GByteArray *u16_buf = get_scratch_buffer();
-                if (qemu_plugin_read_memory_vaddr(name_buf_ptr, u16_buf, name_len) && u16_buf->len >= name_len) {
-                    char *utf8 = g_convert((const char *)u16_buf->data, name_len, "UTF-8",
-                                           "UTF-16LE", NULL, NULL, NULL);
-                    if (utf8 && utf8[0] != '\0') {
-                        PebModuleEntry *m = g_new0(PebModuleEntry, 1);
-                        m->base = dll_base;
-                        m->size = size_of_image;
-                        m->name = utf8;
-                        g_ptr_array_add(mods, m);
-                    } else {
-                        g_free(utf8);
-                    }
-                }
-            }
-        }
-
-        uint64_t next_flink = 0;
-        if (!read_guest_ptr_bits(flink, bits, &next_flink) || next_flink == flink) {
-            break;
-        }
-        flink = next_flink;
+    /* The head's first link is already part of the cache key. Checkpoint
+     * doubling also stops malformed cycles that do not include the head. */
+    uint64_t link = 0, entry = root->first, checkpoint = entry;
+    for (unsigned i = 0; i < MAX_PEB_MODULES && entry != root->head; i++) {
+        LoaderNode node;
+        if (!read_loader_node(entry, root->bits, &node)) break;
+        add_loader_module(mods, root->bits, link, entry, &node);
+        if (node.next == checkpoint || node.next == root->first || node.next == entry) break;
+        link = entry;
+        entry = node.next;
+        if (!(i & (i + 1))) checkpoint = entry;
     }
+}
+
+/* A stable list head does not imply a stable module. Validate both links,
+ * range and the actual UTF-16 bytes, including in-place name changes. */
+static bool module_current(const PebModuleEntry *m)
+{
+    uint64_t link;
+    LoaderNode node;
+    if (m->predecessor && (!read_guest_ptr_bits(m->predecessor, m->bits, &link) ||
+                           link != m->entry)) return false;
+    if (!read_loader_node(m->entry, m->bits, &node) || node.base != m->base ||
+        node.next != m->successor || node.size != m->size ||
+        (uint16_t)node.lengths != m->name_len) return false;
+    const uint8_t *raw = read_loader_name(&node, m->bits);
+    return raw && !memcmp(raw, m->raw_name, m->name_len);
+}
+
+/* An unmapped PC may have just acquired a module. Verify the actual ranges
+ * without repeatedly converting all DLL names for anonymous/JIT code. */
+static bool loader_ranges_current(const PebKey *key, const GPtrArray *mods)
+{
+    for (unsigned i = 0; i < key->count; i++) {
+        const PebRoot *root = &key->roots[i];
+        uint64_t entry = root->first;
+        for (unsigned j = 0; entry != root->head; j++) {
+            LoaderNode node;
+            if (j >= MAX_PEB_MODULES || !read_loader_node(entry, root->bits, &node)) return false;
+            const PebModuleEntry *m = lookup_module_in_array(mods, node.base);
+            if (!m || m->bits != root->bits || m->base != node.base || m->size != node.size ||
+                m->entry != entry || m->successor != node.next) return false;
+            entry = node.next;
+        }
+    }
+    return true;
 }
 
 static bool same_peb_key(const PebKey *a, const PebKey *b)
@@ -1636,16 +1948,34 @@ static GPtrArray *cached_modules(const PebKey *key, uint64_t rip, gint64 now)
         PebCacheEntry *e = &peb_cache[i];
         if (!e->modules || !same_peb_key(&e->key, key)) continue;
         gint64 age = now - e->timestamp;
-        /* Loader head changes invalidate immediately. A lookup miss also
-         * prompts an early refresh, rate limited for anonymous code. */
-        if (age < peb_cfg.ttl_us && (age < 10000 || lookup_module_in_array(e->modules, rip))) {
+        if (age >= 0 && age < peb_cfg.ttl_us) {
             mods = g_ptr_array_ref(e->modules);
             e->used = now;
         }
         break;
     }
     g_mutex_unlock(&peb_cache_mutex);
+    if (!mods) return NULL;
+    /* Never read the guest under the shared cache lock. A new mapping at
+     * a previously missing address must be visible even on the first hit. */
+    const PebModuleEntry *hit = lookup_module_in_array(mods, rip);
+    if (hit) {
+        if (!module_current(hit)) goto stale;
+    } else if (is_valid_peb_ptr_bits(rip, peb_cfg.guest_bits) && !loader_ranges_current(key, mods)) {
+        goto stale;
+    }
+    for (unsigned i = 0; i < key->count; i++) {
+        uint64_t image = key->roots[i].image_base;
+        if (!image) continue;
+        const PebModuleEntry *main_image = lookup_module_in_array(mods, image);
+        if (!main_image || main_image->base != image ||
+            (hit != main_image && !module_current(main_image))) goto stale;
+        break;
+    }
     return mods;
+stale:
+    g_ptr_array_unref(mods);
+    return NULL;
 }
 
 static void cache_modules(const PebKey *key, gint64 now, GPtrArray *mods)
@@ -1668,78 +1998,100 @@ static void cache_modules(const PebKey *key, gint64 now, GPtrArray *mods)
     g_mutex_unlock(&peb_cache_mutex);
 }
 
-static void resolve_guest_context(GuestContext *ctx)
+/* A PID/TID filter, a pending return or an unchanged value can reject a
+ * visit without walking any DLLs. Preserve the same TEB and PEB roots for
+ * later predicates and for the event if the visit is accepted. */
+static void identify_guest(GuestContext *ctx)
 {
-    read_reg_u64("cr3", &ctx->cr3);
+    if (ctx->identified) return;
+    ctx->identified = true;
+    if (system_emulation) read_reg(reg_cr3, ctx->regs, &ctx->cr3);
     if (!peb_cfg.enabled) return;
-    PebKey key = { .cr3 = ctx->cr3 & 0x7FFFFFFFFFFFF000ULL };
+    PebKey *key = &ctx->peb;
+    key->cr3 = ctx->cr3 & UINT64_C(0x7ffffffffffff000);
     if (peb_cfg.guest_bits == 64) {
-        bool have_gs = read_peb_root("gs_base", 64, &key.roots[0], ctx);
-        if (!have_gs || key.roots[0].first == key.roots[0].head) {
+        bool have_gs = read_peb_root(reg_gs, 64, &key->roots[0], ctx);
+        if (!have_gs || key->roots[0].first == key->roots[0].head) {
             PebRoot alternate;
-            GuestContext ids = { 0 };
-            if (read_peb_root("k_gs_base", 64, &alternate, &ids) &&
+            GuestContext ids = { .regs = ctx->regs };
+            if (read_peb_root(reg_kernel_gs, 64, &alternate, &ids) &&
                 (!have_gs || alternate.first != alternate.head)) {
-                key.roots[0] = alternate;
+                key->roots[0] = alternate;
                 ctx->pid = ids.pid;
                 ctx->tid = ids.tid;
+                ctx->image_base = ids.image_base;
                 have_gs = true;
             }
         }
-        if (have_gs) key.count++;
+        if (have_gs) key->count++;
     }
-    if (read_peb_root("fs_base", 32, &key.roots[key.count], ctx)) key.count++;
-    if (!key.count) return;
+    if (read_peb_root(reg_fs, 32, &key->roots[key->count], ctx)) key->count++;
+}
 
-    bool cacheable = key.cr3 && peb_cfg.ttl_us > 0;
-    gint64 now = g_get_monotonic_time();
-    g_autoptr(GPtrArray) mods = cacheable ? cached_modules(&key, ctx->rip, now) : NULL;
+static void resolve_guest_context(GuestContext *ctx)
+{
+    if (ctx->resolved) return;
+    ctx->resolved = true;
+    identify_guest(ctx);
+    const PebKey *key = &ctx->peb;
+    if (!key->count) return;
+    bool cacheable = key->cr3 && peb_cfg.ttl_us > 0;
+    gint64 now = cacheable ? g_get_monotonic_time() : 0;
+    GPtrArray *mods = cacheable ? cached_modules(key, ctx->rip, now) : NULL;
     if (!mods) {
         STAT_ADD(peb_walk_total, 1);
         mods = g_ptr_array_new_with_free_func(free_peb_module_entry);
-        for (unsigned i = 0; i < key.count; i++) walk_loader_list(&key.roots[i], mods);
-        if (cacheable) cache_modules(&key, now, mods);
+        for (unsigned i = 0; i < key->count; i++) walk_loader_list(&key->roots[i], mods);
+        if (cacheable) cache_modules(key, now, mods);
     }
     ctx->walks = STAT_LOAD(peb_walk_total);
-    ctx->modules = g_ptr_array_ref(mods);
+    ctx->modules = mods;
     const PebModuleEntry *hit = lookup_module_in_array(mods, ctx->rip);
     if (hit) {
-        ctx->module = g_strdup(hit->name);
+        ctx->module = hit->name;
+        ctx->module_folded = hit->folded;
         ctx->base = hit->base;
         ctx->module_size = hit->size;
         ctx->rva = ctx->rip - hit->base;
     }
-    for (unsigned i = 0; i < key.count; i++) {
-        uint64_t image = key.roots[i].image_base;
+    for (unsigned i = 0; i < key->count; i++) {
+        uint64_t image = key->roots[i].image_base;
         if (!image) continue;
         if (!ctx->image_base) ctx->image_base = image;
         const PebModuleEntry *main_image = lookup_module_in_array(mods, image);
         if (main_image && main_image->base == image) {
             ctx->image_base = image;
-            ctx->process = g_strdup(main_image->name);
+            ctx->process = main_image->name;
+            ctx->process_folded = main_image->folded;
             break;
         }
     }
 }
 
+static void clear_hit_state(GuestContext *ctx)
+{
+    g_clear_pointer(&ctx->input, g_free);
+    if (ctx->link_json) g_string_free(g_steal_pointer(&ctx->link_json), TRUE);
+    ctx->had_sample = false;
+}
+
 static void clear_guest_context(GuestContext *ctx)
 {
-    g_free(ctx->module);
+    clear_hit_state(ctx);
     g_clear_pointer(&ctx->modules, g_ptr_array_unref);
-    g_free(ctx->process);
-    g_free(ctx->input);
-    if (ctx->link_json) g_string_free(ctx->link_json, TRUE);
 }
 
 G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(GuestContext, clear_guest_context)
 
 static void append_pc(GString *json, uint64_t pc, GPtrArray *modules)
 {
-    g_string_append_printf(json, "{\"pc\":\"0x%llx\"", (unsigned long long)pc);
+    g_string_append(json, "{\"pc\":");
+    json_hex_u64(json, pc);
     const PebModuleEntry *m = lookup_module_in_array(modules, pc);
     if (m) {
         json_string(json, "module", m->name);
-        g_string_append_printf(json, ",\"rva\":\"0x%llx\"", (unsigned long long)(pc - m->base));
+        g_string_append(json, ",\"rva\":");
+        json_hex_u64(json, pc - m->base);
     }
     g_string_append_c(json, '}');
 }
@@ -1754,7 +2106,7 @@ static void append_callstack(GString *json, const GuestContext *ctx, uint64_t sp
     const char *stop = "limit";
     g_string_append(json, ",\"callstack\":[");
     append_pc(json, ctx->rip, ctx->modules);
-    if (!read_reg_u64(width == 4 ? "ebp" : "rbp", &fp)) stop = "unavailable";
+    if (!read_reg(reg_fp, ctx->regs, &fp)) stop = "unavailable";
     else for (unsigned i = 1; i < limit; i++) {
         if (!fp) { stop = "end"; break; }
         if (fp < sp || fp > high - (2 * width - 1) || fp % width) {
@@ -1785,7 +2137,7 @@ typedef struct {
 } TraceRequest;
 
 typedef struct {
-    unsigned vcpu;
+    unsigned vcpu, pos;
     uint64_t seq, cr3;
     uint64_t floor[MAX_ANCHORS];
     uint32_t pending;
@@ -1793,23 +2145,30 @@ typedef struct {
     uint64_t pcs[];
 } TraceRing;
 
+typedef struct {
+    uint64_t toggled;
+    TraceRing *ring;
+} TraceSlot;
+
 static unsigned trace_size;
+static uint32_t history_anchors;
+static bool trace_always;
 static struct qemu_plugin_scoreboard *trace_slots;
 static GPtrArray *trace_rings;
 static GMutex trace_mutex;
 
 static TraceRing *get_ring(unsigned vcpu)
 {
-    TraceRing **slot = qemu_plugin_scoreboard_find(trace_slots, vcpu);
-    if (!*slot) {
+    TraceSlot *slot = qemu_plugin_scoreboard_find(trace_slots, vcpu);
+    if (!slot->ring) {
         TraceRing *ring = g_malloc0(sizeof(TraceRing) + trace_size * sizeof(uint64_t));
         ring->vcpu = vcpu;
         g_mutex_lock(&trace_mutex);
         g_ptr_array_add(trace_rings, ring);
         g_mutex_unlock(&trace_mutex);
-        *slot = ring;
+        slot->ring = ring;
     }
-    return *slot;
+    return slot->ring;
 }
 
 static void append_blocks(GString *json, const TraceRing *ring, GPtrArray *mods,
@@ -1866,7 +2225,16 @@ static void close_trace(TraceRing *ring, const char *reason)
 {
     if (ring->pending) emit_tails(ring, reason);
     ring->seq = 0;
+    ring->pos = 0;
     memset(ring->floor, 0, sizeof(ring->floor));
+}
+
+/* A zero-initialized scoreboard starts on for history-before, off for
+ * tails alone. No control thread ever touches a vCPU's scoreboard. */
+static void set_tracing(unsigned vcpu, bool enabled)
+{
+    qemu_plugin_u64_set(qemu_plugin_scoreboard_u64(trace_slots), vcpu,
+                        enabled != (history_anchors != 0));
 }
 
 static void record_tb(unsigned vcpu, void *pc)
@@ -1876,7 +2244,7 @@ static void record_tb(unsigned vcpu, void *pc)
     TraceRing *ring = get_ring(vcpu);
     if (system_emulation) {
         uint64_t cr3 = 0;
-        read_reg_u64("cr3", &cr3);
+        read_reg(reg_cr3, NULL, &cr3);
         cr3 &= UINT64_C(0x7ffffffffffff000);
         if (ring->cr3 != cr3) {
             close_trace(ring, "address_space_changed");
@@ -1884,8 +2252,12 @@ static void record_tb(unsigned vcpu, void *pc)
         }
     }
     if (ring->pending && control_fd >= 0) emit_tails(ring, NULL);
-    ring->pcs[++ring->seq % trace_size] = (uintptr_t)pc;
+    ring->seq++;
+    if (++ring->pos == trace_size) ring->pos = 0;
+    ring->pcs[ring->pos] = (uintptr_t)pc;
     if (ring->pending) emit_tails(ring, NULL);
+    if (!trace_always && !ring->pending && !(STAT_LOAD(active_anchors) & history_anchors))
+        set_tracing(vcpu, false);
     if (control_fd >= 0) g_rw_lock_reader_unlock(&control_gate);
 }
 
@@ -1900,6 +2272,10 @@ static void capture_history(GString *json, const AnchorConfig *ac, const GuestCo
         append_blocks(json, ring, ctx->modules, ring->seq - count, count);
     }
     if (ac->history_after) {
+        if (!trace_always && !ring->pending) {
+            ring->cr3 = ctx->cr3 & UINT64_C(0x7ffffffffffff000);
+            set_tracing(vcpu, true);
+        }
         TraceRequest *r = g_new0(TraceRequest, 1);
         *r = (TraceRequest){ ring->seq, hit, ac->generation,
                              ctx->modules ? g_ptr_array_ref(ctx->modules) : NULL };
@@ -1918,7 +2294,7 @@ static bool inspect_pe_header(
     uint16_t subsystem[1])
 {
     GByteArray *dos = get_scratch_buffer();
-    if (base_va > UINT64_MAX - 0x3f || !qemu_plugin_read_memory_vaddr(base_va, dos, 0x40) || dos->len < 0x40) {
+    if (!guest_range_valid(base_va, 0x40) || !qemu_plugin_read_memory_vaddr(base_va, dos, 0x40) || dos->len < 0x40) {
         return false;
     }
     if (dos->data[0] != 'M' || dos->data[1] != 'Z') {
@@ -1927,7 +2303,7 @@ static bool inspect_pe_header(
     uint32_t e_lfanew = 0;
     memcpy(&e_lfanew, dos->data + 0x3c, sizeof(uint32_t));
     e_lfanew = GUINT32_FROM_LE(e_lfanew);
-    if (e_lfanew < 0x40 || e_lfanew > 0x100000 || base_va > UINT64_MAX - e_lfanew - 0x5f) {
+    if (e_lfanew < 0x40 || e_lfanew > 0x100000 || !guest_range_valid(base_va, (uint64_t)e_lfanew + 0x60)) {
         return false;
     }
 
@@ -1958,22 +2334,164 @@ static bool inspect_pe_header(
     return (size_of_image[0] > 0 && size_of_image[0] <= (uint32_t)MAX_PE_IMAGE_SIZE);
 }
 
-static double calc_buffer_entropy(const uint8_t data[], size_t len)
+static void append_hex_bytes(GString *json, const uint8_t *bytes, size_t size)
 {
-    if (len == 0) return 0.0;
-    uint64_t hist[256] = { 0 };
-    for (size_t i = 0; i < len; i++) {
-        hist[data[i]]++;
+    static const char digits[] = "0123456789abcdef";
+    size_t off = json->len;
+    g_string_set_size(json, off + size * 2);
+    char *dst = json->str + off;
+    for (size_t i = 0; i < size; i++) {
+        *dst++ = digits[bytes[i] >> 4];
+        *dst++ = digits[bytes[i] & 15];
     }
+}
+
+/* The last read chunk often contains a changing footer. Save the library's
+ * streaming state just before it, and clone it only for a verified prefix. */
+static size_t digest_prefix_len(size_t len)
+{
+    return len >= 3 * CHUNK_SIZE ? (len - 1) / CHUNK_SIZE * CHUNK_SIZE : 0;
+}
+
+#ifdef ANCHOR_WITH_OPENSSL
+/* Loading libcrypto eagerly costs more than a short trace. Resolve only
+ * the ABI matching the build headers. Only the serialized writer opens it,
+ * and all snapshots are released before the plugin closes the handle. */
+static struct {
+    void *handle;
+    bool tried;
+    __typeof__(&EVP_MD_CTX_new) create;
+    __typeof__(&EVP_MD_CTX_free) destroy;
+    __typeof__(&EVP_MD_CTX_copy_ex) copy;
+    __typeof__(&EVP_sha256) sha256;
+    __typeof__(&EVP_DigestInit_ex) init;
+    __typeof__(&EVP_DigestUpdate) update;
+    __typeof__(&EVP_DigestFinal_ex) finish;
+} crypto;
+
+static bool load_crypto(void)
+{
+    if (crypto.tried) return crypto.handle != NULL;
+    crypto.tried = true;
+#ifdef OPENSSL_SHLIB_VERSION
+    const char *name = "libcrypto.so." G_STRINGIFY(OPENSSL_SHLIB_VERSION);
+#else
+    const char *name = "libcrypto.so.1.1";
+#endif
+    void *handle = dlopen(name, RTLD_LOCAL | RTLD_NOW);
+    if (!handle) return false;
+#define LOAD_EVP(field, fn) crypto.field = (__typeof__(&fn))dlsym(handle, #fn)
+    LOAD_EVP(create, EVP_MD_CTX_new);
+    LOAD_EVP(destroy, EVP_MD_CTX_free);
+    LOAD_EVP(copy, EVP_MD_CTX_copy_ex);
+    LOAD_EVP(sha256, EVP_sha256);
+    LOAD_EVP(init, EVP_DigestInit_ex);
+    LOAD_EVP(update, EVP_DigestUpdate);
+    LOAD_EVP(finish, EVP_DigestFinal_ex);
+#undef LOAD_EVP
+    if (!crypto.create || !crypto.destroy || !crypto.copy || !crypto.sha256 ||
+        !crypto.init || !crypto.update || !crypto.finish) {
+        dlclose(handle);
+        return false;
+    }
+    crypto.handle = handle;
+    return true;
+}
+#endif
+
+static DigestState *copy_digest(const DigestState *src)
+{
+#ifdef ANCHOR_WITH_OPENSSL
+    DigestState *copy = crypto.create();
+    if (copy && crypto.copy(copy, src) == 1) return copy;
+    crypto.destroy(copy);
+    return NULL;
+#else
+    return g_checksum_copy(src);
+#endif
+}
+
+static void free_digest(DigestState *state)
+{
+    if (!state) return;
+#ifdef ANCHOR_WITH_OPENSSL
+    crypto.destroy(state);
+#else
+    g_checksum_free(state);
+#endif
+}
+
+static char *capture_sha256(const uint8_t *data, size_t len, SharedCapture *cache)
+{
+    size_t prefix = cache ? digest_prefix_len(len) : 0;
+#ifdef ANCHOR_WITH_OPENSSL
+    if (len >= SUBCHUNK_SIZE && load_crypto()) {
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int size = 0;
+        bool resume = prefix && cache->sha_prefix;
+        DigestState *ctx = resume ? copy_digest(cache->sha_prefix) : crypto.create();
+        bool ok = ctx != NULL;
+        if (ok && !resume) {
+            ok = crypto.init(ctx, crypto.sha256(), NULL) == 1;
+            if (ok && prefix) {
+                ok = crypto.update(ctx, data, prefix) == 1;
+                if (ok) cache->sha_prefix = copy_digest(ctx);
+            }
+        }
+        ok = ok && crypto.update(ctx, data + prefix, len - prefix) == 1 &&
+             crypto.finish(ctx, digest, &size) == 1;
+        free_digest(ctx);
+        if (ok && size == 32) {
+            GString *hex = g_string_sized_new(64);
+            append_hex_bytes(hex, digest, size);
+            return g_string_free(hex, FALSE);
+        }
+    }
+#else
+    if (prefix) {
+        if (!cache->sha_prefix) {
+            cache->sha_prefix = g_checksum_new(G_CHECKSUM_SHA256);
+            g_checksum_update(cache->sha_prefix, data, prefix);
+        }
+        g_autoptr(GChecksum) ctx = copy_digest(cache->sha_prefix);
+        g_checksum_update(ctx, data + prefix, len - prefix);
+        return g_strdup(g_checksum_get_string(ctx));
+    }
+#endif
+    return g_compute_checksum_for_data(G_CHECKSUM_SHA256, data, len);
+}
+
+static double entropy_from_counts(const uint32_t *counts, size_t len)
+{
     double ent = 0.0;
     double inv_total = 1.0 / (double)len;
-    for (int i = 0; i < 256; i++) {
-        if (hist[i] > 0) {
-            double p = (double)hist[i] * inv_total;
+    for (unsigned i = 0; i < 256; i++) {
+        if (counts[i]) {
+            double p = (double)counts[i] * inv_total;
             ent -= p * log2(p);
         }
     }
     return ent;
+}
+
+static double calc_buffer_entropy(const uint8_t data[], size_t len, SharedCapture *cache)
+{
+    if (!len) return 0.0;
+    if (cache && cache->histogram) return entropy_from_counts(cache->histogram, len);
+    /* Independent counters break the dependency chain for long runs of
+     * the same byte. A capture is bounded well below UINT32_MAX. */
+    uint32_t hist[4][256] = { 0 };
+    size_t pos = 0;
+    for (; pos + 4 <= len; pos += 4) {
+        hist[0][data[pos]]++;
+        hist[1][data[pos + 1]]++;
+        hist[2][data[pos + 2]]++;
+        hist[3][data[pos + 3]]++;
+    }
+    for (; pos < len; pos++) hist[0][data[pos]]++;
+    for (unsigned i = 0; i < 256; i++) hist[0][i] += hist[1][i] + hist[2][i] + hist[3][i];
+    if (cache && len >= 3 * CHUNK_SIZE) cache->histogram = g_memdup2(hist[0], sizeof(hist[0]));
+    return entropy_from_counts(hist[0], len);
 }
 
 static void record_zero_hole(Capture *res, size_t off, size_t len)
@@ -2010,12 +2528,27 @@ static void append_page_map(GString *json, const Capture *c)
 /* Probe large runs first. On failure subdivide only the failed run, down to
  * guest page boundaries. A completely inaccessible range never becomes a
  * successful dump of zeros. */
-static bool capture_guest_memory(uint64_t va, size_t total, HolePolicy policy, Capture *res)
+static bool capture_guest_memory(uint64_t va, size_t total, HolePolicy policy,
+                                 Capture *res, uint8_t *prior, bool compact)
 {
-    if (!total || va > UINT64_MAX - (total - 1)) return false;
+    if (!guest_range_valid(va, total)) return false;
     res->first_offset = va & (PAGE_SIZE_FALLBACK - 1);
     res->page_count = (res->first_offset + total + PAGE_SIZE_FALLBACK - 1) / PAGE_SIZE_FALLBACK;
+    /* Avoid an extra full copy for large contiguous regions. Limit the
+     * speculative read so a sparse 512 MiB range stays cheap to probe. */
+    if (!prior && total > CHUNK_SIZE && total <= DIRECT_READ_LIMIT) {
+        uint8_t *data = g_try_malloc(total);
+        if (!data) return false;
+        g_autoptr(GByteArray) direct = g_byte_array_new_take(data, total);
+        g_byte_array_set_size(direct, 0);
+        if (qemu_plugin_read_memory_vaddr(va, direct, total) && direct->len >= total) {
+            res->data = g_byte_array_free(g_steal_pointer(&direct), FALSE);
+            res->len = res->read_len = total;
+            return true;
+        }
+    }
     g_autoptr(GByteArray) buf = g_byte_array_new();
+    g_autoptr(GByteArray) patch = NULL;
     size_t offset = 0, chunk_end = 0, sub_end = 0;
     while (offset < total) {
         size_t page_left = PAGE_SIZE_FALLBACK - ((va + offset) & (PAGE_SIZE_FALLBACK - 1));
@@ -2041,6 +2574,23 @@ static bool capture_guest_memory(uint64_t va, size_t total, HolePolicy policy, C
             if (stop) break;
             continue;
         }
+        /* Compare every byte, even with dedup enabled. Keep one different
+         * chunk for the writer. A second difference or a hole falls back to
+         * a private buffer, using only data already read during this visit. */
+        if (!res->data && prior && offset == res->len) {
+            bool equal = !memcmp(prior + offset, buf->data, request);
+            if (equal || (compact && !patch)) {
+                if (!equal) {
+                    res->patch_offset = offset;
+                    patch = buf;
+                    buf = g_byte_array_new();
+                }
+                offset += request;
+                if (!patch) res->verified_prefix = offset;
+                res->len = res->read_len = offset;
+                continue;
+            }
+        }
         if (!res->data && !offset && request == total) {
             res->data = g_byte_array_free(g_steal_pointer(&buf), FALSE);
             res->len = res->read_len = total;
@@ -2049,6 +2599,11 @@ static bool capture_guest_memory(uint64_t va, size_t total, HolePolicy policy, C
         if (!res->data) {
             res->data = g_try_malloc0(total);
             if (!res->data) return false;
+            if (res->len) memcpy(res->data, prior, res->len);
+            if (patch) {
+                memcpy(res->data + res->patch_offset, patch->data, patch->len);
+                g_clear_pointer(&patch, g_byte_array_unref);
+            }
         }
         if (offset > res->len) record_zero_hole(res, res->len, offset - res->len);
         memcpy(res->data + offset, buf->data, request);
@@ -2057,6 +2612,18 @@ static bool capture_guest_memory(uint64_t va, size_t total, HolePolicy policy, C
         res->len = offset;
     }
     if (!res->read_len) return false;
+    if (!res->data) {
+        if (res->len == total) {
+            res->data = prior;
+            res->patch = g_steal_pointer(&patch);
+            return true;
+        }
+        /* A readable prefix was followed by an inaccessible tail. */
+        res->data = g_try_malloc0(policy == HOLES_ZERO ? total : res->len);
+        if (!res->data) return false;
+        memcpy(res->data, prior, res->len);
+        if (patch) memcpy(res->data + res->patch_offset, patch->data, patch->len);
+    }
     if (res->len < total) {
         if (policy == HOLES_ZERO) {
             record_zero_hole(res, res->len, total - res->len);
@@ -2068,6 +2635,128 @@ static bool capture_guest_memory(uint64_t va, size_t total, HolePolicy policy, C
         }
     }
     return true;
+}
+
+static void release_capture(SharedCapture *shared, uint8_t *data)
+{
+    if (shared) {
+        g_mutex_lock(&capture_mutex);
+        bool last = --shared->refs == 0;
+        if (last && shared->stream) shared->stream->latest = NULL;
+        g_mutex_unlock(&capture_mutex);
+        if (!last) return;
+        free_digest(shared->sha_prefix);
+        g_free(shared->histogram);
+        g_free(shared);
+    }
+    g_free(data);
+}
+
+/* Multiple named dumps can request exactly the same range in one event.
+ * Share only the immutable payload. Each stream still owns its validity
+ * map, files, deduplication index, checkpoints and comparison history. */
+static bool share_sibling(WriteJob *job, WriteJob *earlier)
+{
+    for (WriteJob *other = earlier; other; other = other->next) {
+        Capture *src = &other->capture;
+        if (!src->data || other->va != job->va || other->req_len != job->req_len) continue;
+        if (!src->shared) {
+            src->shared = g_new(SharedCapture, 1);
+            *src->shared = (SharedCapture){ .refs = 2, .len = src->len, .data = src->data };
+        } else {
+            g_mutex_lock(&capture_mutex);
+            src->shared->refs++;
+            g_mutex_unlock(&capture_mutex);
+        }
+        job->capture = *src;
+        if (src->unreadable)
+            job->capture.unreadable = g_memdup2(src->unreadable, (src->page_count + 7) / 8);
+        STAT_ADD(job->ac->stats.bytes_reused, src->len);
+        return true;
+    }
+    return false;
+}
+
+/* A delayed writer must never displace a newer capture made by a vCPU.
+ * Patches always refer to one complete immutable buffer, never a chain. */
+static void publish_capture(WriteJob *job, SharedCapture *basis)
+{
+    DumpStream *stream = job->stream;
+    Capture *c = &job->capture;
+    c->shared = g_new(SharedCapture, 1);
+    *c->shared = (SharedCapture){ .refs = 1, .len = c->len, .data = c->data };
+    g_mutex_lock(&capture_mutex);
+    c->shared->serial = ++capture_serial;
+    if (!basis || stream->latest == basis) {
+        if (stream->latest) stream->latest->stream = NULL;
+        stream->latest = c->shared;
+        c->shared->stream = stream;
+    }
+    g_mutex_unlock(&capture_mutex);
+}
+
+static bool materialize_patch(WriteJob *job)
+{
+    Capture *c = &job->capture;
+    g_autoptr(GByteArray) patch = g_steal_pointer(&c->patch);
+    SharedCapture *basis = c->shared;
+    size_t end = c->patch_offset + patch->len;
+    uint8_t *copy = g_try_malloc(c->len);
+    if (!copy) return false;
+    memcpy(copy, basis->data, c->patch_offset);
+    memcpy(copy + c->patch_offset, patch->data, patch->len);
+    memcpy(copy + end, basis->data + end, c->len - end);
+    c->data = copy;
+    publish_capture(job, basis);
+    /* Only the serialized writer uses analysis state. The original owner
+     * can still be waiting for submission, in which case there is no cache. */
+    if (basis->sha_prefix && c->verified_prefix >= digest_prefix_len(c->len))
+        c->shared->sha_prefix = copy_digest(basis->sha_prefix);
+    if (basis->histogram) {
+        uint32_t *counts = g_memdup2(basis->histogram, 256 * sizeof(uint32_t));
+        for (size_t i = c->patch_offset; i < end; i++) {
+            if (basis->data[i] == copy[i]) continue;
+            counts[basis->data[i]]--;
+            counts[copy[i]]++;
+        }
+        c->shared->histogram = counts;
+    }
+    release_capture(basis, basis->data);
+    return true;
+}
+
+static bool capture_payload(WriteJob *job)
+{
+    DumpStream *stream = job->stream;
+    Capture *c = &job->capture;
+    if (job->req_len < CHUNK_SIZE || !(dedup_enabled || job->ac->diff || opt_sha256 || opt_entropy))
+        return capture_guest_memory(job->va, job->req_len, job->ac->holes, c, NULL, false);
+
+    /* Hold the reference, never the lock, across guest memory accesses. */
+    g_mutex_lock(&capture_mutex);
+    SharedCapture *prior = stream->latest;
+    if (prior && prior->len == job->req_len) prior->refs++;
+    else prior = NULL;
+    g_mutex_unlock(&capture_mutex);
+
+    /* A plain writer can usually drain faster than copying the patch into
+     * a full buffer. Reserve this path for expensive background processing. */
+    if (prior) c->compared_to = prior->serial;
+    bool compact = prior && (opt_sha256 || opt_entropy || job->ac->compress) &&
+                   job->req_len >= 3 * CHUNK_SIZE && !job->ac->dumps &&
+                   g_atomic_int_get(&writer_running) && job->req_len <= queue_bytes_limit &&
+                   !job->ac->pause_on_hit && !job->ac->exit_on_hit;
+    bool ok = capture_guest_memory(job->va, job->req_len, job->ac->holes, c,
+                                   prior ? prior->data : NULL, compact);
+    if (prior && c->data == prior->data) {
+        c->shared = prior;
+        if (c->patch) STAT_ADD(job->ac->stats.compact_captures, 1);
+        else STAT_ADD(job->ac->stats.bytes_reused, c->len);
+        return true;
+    }
+    if (prior) release_capture(prior, prior->data);
+    if (ok && c->len == job->req_len) publish_capture(job, NULL);
+    return ok;
 }
 
 static void append_ranges(GString *json, const char *name, const ByteRange *ranges, size_t count)
@@ -2090,9 +2779,9 @@ static void append_decimal(GString *json, const char *name, double value)
 static void clear_snapshot(Snapshot *prev)
 {
     history_bytes -= prev->len;
-    if (prev->data) g_queue_remove(&history_lru, prev);
+    if (prev->data) g_queue_unlink(&history_lru, &prev->lru);
     g_free(prev->unreadable);
-    g_free(prev->data);
+    release_capture(prev->shared, prev->data);
     g_free(prev->path);
     g_free(prev->sha256);
     *prev = (Snapshot){ 0 };
@@ -2107,6 +2796,9 @@ static void reset_stream(DumpStream *stream)
 
 static void clear_stream(DumpStream *stream)
 {
+    /* A sibling may retain this payload after the stream itself is freed. */
+    if (stream->latest) stream->latest->stream = NULL;
+    stream->latest = NULL;
     clear_snapshot(&stream->prev);
     g_clear_pointer(&stream->seen, g_hash_table_destroy);
 }
@@ -2131,7 +2823,8 @@ static void remember_snapshot(WriteJob *job, const char *path, uint64_t hit,
     Snapshot *prev = &job->stream->prev;
     if (ac->diff == DIFF_OFF && !(dedup_enabled && (opt_sha256 || opt_entropy))) return;
     clear_snapshot(prev);
-    if (c->len > history_limit) return;
+    /* A reset also clears history. There is no consumer after the final hit. */
+    if (job->hit == ac->max_count || c->len > history_limit) return;
     while (history_bytes > history_limit - c->len) {
         Snapshot *oldest = g_queue_peek_head(&history_lru);
         if (!oldest) return;
@@ -2140,33 +2833,68 @@ static void remember_snapshot(WriteJob *job, const char *path, uint64_t hit,
     *prev = (Snapshot){
         .va = job->va, .cr3 = job->cr3, .hit = hit, .sample_hit = job->hit, .xxh64 = hash,
         .len = c->len, .data = g_steal_pointer(&c->data),
+        .shared = g_steal_pointer(&c->shared),
         .path = g_strdup(path), .sha256 = g_strdup(sha256), .entropy = entropy,
         .unreadable = g_steal_pointer(&c->unreadable), .page_count = c->page_count
     };
-    g_queue_push_tail(&history_lru, prev);
+    prev->lru.data = prev;
+    g_queue_push_tail_link(&history_lru, &prev->lru);
     history_bytes += c->len;
+}
+
+/* Bit i corresponds to byte i. The scalar tail never reads past either
+ * snapshot. Hosts without SSE2 use it for the whole range. */
+static inline unsigned difference_mask(const uint8_t *a, const uint8_t *b, size_t len)
+{
+#ifdef __SSE2__
+    if (len == 16) {
+        __m128i left = _mm_loadu_si128((const __m128i *)a);
+        __m128i right = _mm_loadu_si128((const __m128i *)b);
+        return (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(left, right)) ^ 0xffffU;
+    }
+#endif
+    unsigned mask = 0;
+    for (size_t i = 0; i < len; i++) mask |= (unsigned)(a[i] != b[i]) << i;
+    return mask;
 }
 
 /* Page ranges are complete because they are the index for a .delta file.
  * Byte-level differences are a bounded diagnostic preview. */
-static size_t changed_ranges(const Snapshot *prev, const Capture *c, bool same,
+static size_t changed_ranges(const Snapshot *prev, const Capture *c, size_t begin, size_t stop_at,
                              GArray *pages, GString *json)
 {
     size_t changed = 0, modified = 0, runs = 0, end = 0;
     ByteRange bytes[MAX_MODIFIED_RANGES];
-    for (size_t off = 0; !same && off < c->len; off += PAGE_SIZE_FALLBACK) {
+    /* A partially verified page still belongs to the on-disk delta. */
+    begin -= begin % PAGE_SIZE_FALLBACK;
+    for (size_t off = begin; off < stop_at; off += PAGE_SIZE_FALLBACK) {
         size_t len = MIN((size_t)PAGE_SIZE_FALLBACK, c->len - off);
         if (!memcmp(prev->data + off, c->data + off, len)) continue;
         changed += len;
-        for (size_t i = off; i < off + len; i++) {
-            if (prev->data[i] == c->data[i]) continue;
-            if (!runs || i != end) {
-                if (runs < MAX_MODIFIED_RANGES) bytes[runs] = (ByteRange){ i, 0 };
-                runs++;
+        for (size_t i = off; i < off + len; i += 16) {
+            unsigned mask = difference_mask(prev->data + i, c->data + i, MIN(16, off + len - i));
+            if (!mask) continue;
+            modified += (unsigned)__builtin_popcount(mask);
+            if (runs > MAX_MODIFIED_RANGES) {
+                /* Count 0->1 transitions, carrying a run across vectors and
+                 * page boundaries even after the diagnostic preview fills. */
+                unsigned starts = mask & ~((mask << 1) | (unsigned)(end == i));
+                runs += (unsigned)__builtin_popcount(starts);
+                end = i + 32 - (unsigned)__builtin_clz(mask);
+                continue;
             }
-            if (runs <= MAX_MODIFIED_RANGES) bytes[runs - 1].len++;
-            modified++;
-            end = i + 1;
+            while (mask) {
+                unsigned start = (unsigned)__builtin_ctz(mask);
+                /* mask is at most 16 bits, so bit 16 always terminates a run. */
+                unsigned stop = (unsigned)__builtin_ctz(~mask & (~0U << start));
+                if (!runs || i + start != end) {
+                    if (runs < MAX_MODIFIED_RANGES) bytes[runs] = (ByteRange){ i + start, 0 };
+                    runs++;
+                }
+                if (runs <= MAX_MODIFIED_RANGES) bytes[runs - 1].len += stop - start;
+                end = i + stop;
+                mask &= ~0U << stop;
+            }
         }
         if (pages->len) {
             ByteRange *last = &g_array_index(pages, ByteRange, pages->len - 1);
@@ -2194,15 +2922,42 @@ static void process_dump(WriteJob *job, bool force_sync)
     Snapshot *prev = &stream->prev;
     bool comparable = prev->data && prev->va == job->va &&
                       prev->cr3 == job->cr3 && prev->len == c->len;
-    bool same = comparable && memcmp(prev->data, c->data, c->len) == 0;
-    uint64_t hash = same ? prev->xxh64 : calc_xxh64(c->data, c->len, 0);
-    g_autofree char *sha256 = NULL;
-    if (opt_sha256) {
-        sha256 = same ? g_strdup(prev->sha256) :
-                        g_compute_checksum_for_data(G_CHECKSUM_SHA256, c->data, c->len);
+    /* The writer can lag several visits behind a vCPU. Only skip bytes
+     * compared to this exact previous payload, never just the same VA. */
+    bool checked = comparable && prev->shared && c->compared_to &&
+                   c->compared_to == prev->shared->serial;
+    size_t begin = checked ? c->verified_prefix : 0;
+    size_t stop_at = checked && c->patch ? c->patch_offset + c->patch->len : c->len;
+    bool relative_to_prev = checked && c->patch;
+    if (c->patch && !materialize_patch(job)) {
+        STAT_ADD(ac->stats.write_errors, 1);
+        g_string_append_printf(json, ",\"captured_len\":%zu,\"read_len\":%zu,\"dumped_len\":0,"
+                               "\"stored_len\":0,\"stored\":false,\"dump_error\":\"allocation_failed\"",
+                               c->len, c->read_len);
+        return;
     }
+    bool same = comparable && !relative_to_prev &&
+                (prev->data == c->data || !memcmp(prev->data + begin, c->data + begin, c->len - begin));
+    SharedCapture *shared = c->shared;
+    uint64_t hash;
+    g_autofree char *sha256 = NULL;
     double entropy = 0;
-    if (opt_entropy) entropy = same ? prev->entropy : calc_buffer_entropy(c->data, c->len);
+    if (shared && shared->analyzed) {
+        hash = shared->hash;
+        if (opt_sha256) sha256 = g_strdup(shared->sha256);
+        entropy = shared->entropy;
+    } else {
+        hash = same ? prev->xxh64 : calc_xxh64(c->data, c->len, 0);
+        if (opt_sha256)
+            sha256 = same ? g_strdup(prev->sha256) : capture_sha256(c->data, c->len, shared);
+        if (opt_entropy) entropy = same ? prev->entropy : calc_buffer_entropy(c->data, c->len, shared);
+        if (shared) {
+            shared->hash = hash;
+            shared->entropy = entropy;
+            if (sha256) g_strlcpy(shared->sha256, sha256, sizeof(shared->sha256));
+            shared->analyzed = true;
+        }
+    }
 
     g_string_append_printf(json, ",\"captured_len\":%zu,\"read_len\":%zu,\"xxh64\":\"0x%016llx\"",
                            c->len, c->read_len, (unsigned long long)hash);
@@ -2238,7 +2993,7 @@ static void process_dump(WriteJob *job, bool force_sync)
     }
     if (ac->diff != DIFF_OFF) {
         if (comparable) {
-            size_t changed = changed_ranges(prev, c, same, spans, json);
+            size_t changed = changed_ranges(prev, c, begin, same ? 0 : stop_at, spans, json);
             g_string_append_printf(json, ",\"base_hit\":%llu,\"changed_bytes\":%zu,"
                                    "\"changed_pages\":%zu,\"page_size\":%d",
                                    (unsigned long long)prev->hit, changed,
@@ -2261,14 +3016,16 @@ static void process_dump(WriteJob *job, bool force_sync)
         g_array_append_val(spans, full);
     }
 
-    g_autofree char *key = NULL;
-    StoredDump *found = NULL;
-    if (stream->seen) {
-        key = g_strdup_printf("%zu:%016llx:%s", c->len, (unsigned long long)hash,
-                              sha256 ? sha256 : "");
-        if (!checkpoint) found = g_hash_table_lookup(stream->seen, key);
-    }
+    DumpKey key = { .hash = hash, .len = c->len, .sha256 = sha256 };
+    StoredDump *found = stream->seen && !checkpoint ? g_hash_table_lookup(stream->seen, &key) : NULL;
+    /* If both buffers are available, a known byte difference always wins
+     * over a matching fingerprint. */
+    if (found && comparable && found->hit == prev->hit && !same) found = NULL;
     if (found) {
+        if (dedup_lru.tail != &found->lru) {
+            g_queue_unlink(&dedup_lru, &found->lru);
+            g_queue_push_tail_link(&dedup_lru, &found->lru);
+        }
         STAT_ADD(ac->stats.duplicates, 1);
         g_string_append_printf(json, ",\"dumped_len\":0,\"stored_len\":0,\"stored\":false,"
                                "\"dedup_skipped\":true,\"dedup_hit\":%llu",
@@ -2319,11 +3076,8 @@ static void process_dump(WriteJob *job, bool force_sync)
         g_string_append_printf(json, ",\"report_embedded\":%s", embedded ? "true" : "false");
     }
     if (stream->seen) {
-        StoredDump *entry = g_new0(StoredDump, 1);
-        entry->basename = g_strdup(basename);
-        entry->hit = job->hit;
         if (checkpoint) g_hash_table_remove_all(stream->seen);
-        g_hash_table_insert(stream->seen, g_steal_pointer(&key), entry);
+        index_dump(stream->seen, &key, basename, job->hit);
     }
     stream->since_full = delta ? stream->since_full + 1 : 1;
     remember_snapshot(job, basename, job->hit, hash, sha256, entropy);
@@ -2340,7 +3094,7 @@ static void finish_dump(WriteJob *job, bool force_sync)
         g_string_append_len(job->json, item->json->str, (gssize)item->json->len);
         g_string_append(job->json, next ? "}," : "}}");
         g_string_free(item->json, TRUE);
-        g_free(item->capture.data);
+        release_capture(item->capture.shared, item->capture.data);
         g_free(item->capture.unreadable);
         g_free(item->filepath);
         g_free(item);
@@ -2350,18 +3104,10 @@ static void finish_dump(WriteJob *job, bool force_sync)
     STAT_ADD(job->ac->stats.processing_us, g_get_monotonic_time() - started);
     if (job->notify) notify_external_orchestrator(job->json->str);
     g_string_free(job->json, TRUE);
-    g_free(job->capture.data);
+    release_capture(job->capture.shared, job->capture.data);
     g_free(job->capture.unreadable);
     g_free(job->filepath);
     g_free(job);
-}
-
-static bool matches_name(const char *filter, const char *name)
-{
-    if (!filter) return true;
-    if (!name) return false;
-    g_autofree char *folded = g_utf8_casefold(name, -1);
-    return !strcmp(filter, folded);
 }
 
 static guint flow_hash(gconstpointer ptr)
@@ -2402,6 +3148,14 @@ static void discard_frames(AnchorConfig *ac)
     refresh_active(ac);
 }
 
+/* Links are embedded in the samples owned by last_values. */
+static void reset_changes(AnchorConfig *ac)
+{
+    if (!ac->last_values) return;
+    g_hash_table_remove_all(ac->last_values);
+    g_queue_init(&ac->change_lru);
+}
+
 static bool value_changed(AnchorConfig *ac, GuestContext *ctx)
 {
     if (!eval_expr(ac->onchange, ctx, &ctx->current)) {
@@ -2410,25 +3164,25 @@ static bool value_changed(AnchorConfig *ac, GuestContext *ctx)
     }
     ChangeSample *sample = g_hash_table_lookup(ac->last_values, &ctx->key);
     if (!sample) {
-        if (g_hash_table_size(ac->last_values) >= MAX_FLOW_KEYS) {
-            GHashTableIter iter;
-            gpointer key, value, oldest = NULL;
-            gint64 age = G_MAXINT64;
-            g_hash_table_iter_init(&iter, ac->last_values);
-            while (g_hash_table_iter_next(&iter, &key, &value)) {
-                ChangeSample *s = value;
-                if (s->used < age) { oldest = key; age = s->used; }
-            }
-            if (oldest) g_hash_table_remove(ac->last_values, oldest);
+        if (ac->change_lru.length == MAX_FLOW_KEYS) {
+            GList *oldest = g_queue_pop_head_link(&ac->change_lru);
+            ChangeSample *old = oldest->data;
+            g_hash_table_remove(ac->last_values, &old->key);
         }
         sample = g_new0(ChangeSample, 1);
-        g_hash_table_insert(ac->last_values, g_memdup2(&ctx->key, sizeof(ctx->key)), sample);
+        sample->key = ctx->key;
+        sample->link.data = sample;
+        g_hash_table_insert(ac->last_values, &sample->key, sample);
+        g_queue_push_tail_link(&ac->change_lru, &sample->link);
     } else {
         ctx->had_sample = true;
         ctx->before = sample->value;
+        if (ac->change_lru.tail != &sample->link) {
+            g_queue_unlink(&ac->change_lru, &sample->link);
+            g_queue_push_tail_link(&ac->change_lru, &sample->link);
+        }
     }
     sample->value = ctx->current;
-    sample->used = g_get_monotonic_time();
     if (ctx->had_sample && ctx->before == ctx->current) {
         STAT_ADD(ac->stats.unchanged, 1);
         return false;
@@ -2482,6 +3236,29 @@ static void arm_target(AnchorConfig *ac, GuestContext *ctx, uint64_t hit)
     refresh_active(target);
 }
 
+/* The shared limit is authoritative even when each vCPU samples locally. */
+static bool claim_hit(AnchorConfig *ac, uint64_t *hit)
+{
+    AnchorStats *stats = &ac->stats;
+    if (ac->max_count) {
+        uint64_t previous = STAT_LOAD(stats->hits);
+        do {
+            if (previous >= ac->max_count) return false;
+            *hit = previous + 1;
+        } while (!__atomic_compare_exchange_n(&stats->hits, &previous, *hit, true,
+                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        if (*hit == ac->max_count) {
+            uint32_t bit = UINT32_C(1) << ac->id;
+            __atomic_fetch_and(&active_anchors, ~bit, __ATOMIC_RELAXED);
+        }
+    } else {
+        *hit = __atomic_add_fetch(&stats->hits, 1, __ATOMIC_RELAXED);
+    }
+    return true;
+}
+
+static bool verify_pattern(AnchorConfig *ac, uint64_t pc);
+
 static bool select_hit(AnchorConfig *ac, unsigned int vcpu, GuestContext *ctx, uint64_t *hit)
 {
     AnchorStats *stats = &ac->stats;
@@ -2491,16 +3268,17 @@ static bool select_hit(AnchorConfig *ac, unsigned int vcpu, GuestContext *ctx, u
         STAT_ADD(stats->filtered, 1);
         return false;
     }
-    if (ac->user_only && !is_user_mode()) {
+    if (ac->user_only && !is_user_mode(ctx->regs)) {
         STAT_ADD(stats->privilege_filtered, 1);
         STAT_ADD(stats->filtered, 1);
         return false;
     }
     if (ac->needs_context) {
-        resolve_guest_context(ctx);
+        if (ac->checks_modules) resolve_guest_context(ctx);
+        else identify_guest(ctx);
         uint64_t *reason = NULL;
-        if (!matches_name(ac->module, ctx->module)) reason = &stats->module_filtered;
-        else if (!matches_name(ac->process, ctx->process)) reason = &stats->process_filtered;
+        if (ac->module && g_strcmp0(ac->module, ctx->module_folded)) reason = &stats->module_filtered;
+        else if (ac->process && g_strcmp0(ac->process, ctx->process_folded)) reason = &stats->process_filtered;
         else if (ac->use_rva && ctx->rva != ac->target_rva) reason = &stats->rva_filtered;
         else if (ac->pid && ctx->pid != ac->pid) reason = &stats->pid_filtered;
         else if (ac->tid && ctx->tid != ac->tid) reason = &stats->tid_filtered;
@@ -2509,6 +3287,12 @@ static bool select_hit(AnchorConfig *ac, unsigned int vcpu, GuestContext *ctx, u
             STAT_ADD(stats->filtered, 1);
             return false;
         }
+    }
+    /* A fixed address can refer to a different build or remapped code.
+     * Reject before consuming a return frame or advancing any sampling. */
+    if (ac->expect && !verify_pattern(ac, ctx->rip)) {
+        STAT_ADD(stats->filtered, 1);
+        return false;
     }
     if (ac->source || ac->target || ac->onchange) ctx->key = thread_key(ctx, vcpu);
     if (ac->source) {
@@ -2537,42 +3321,28 @@ static bool select_hit(AnchorConfig *ac, unsigned int vcpu, GuestContext *ctx, u
         }
     }
     if (ac->onchange && !value_changed(ac, ctx)) return false;
-    STAT_ADD(stats->eligible, 1);
+    uint64_t attempt = __atomic_fetch_add(&stats->eligible, 1, __ATOMIC_RELAXED);
     if (ac->every_n > 1) {
-        uint64_t attempt;
         if (ac->vcpu_attempt) {
             VcpuAttempts *cpu = qemu_plugin_scoreboard_find(ac->vcpu_attempt, vcpu);
-            if (cpu->generation != ac->generation) *cpu = (VcpuAttempts){ ac->generation, 0 };
+            if (cpu->generation != ac->generation)
+                *cpu = (VcpuAttempts){ .generation = ac->generation };
             attempt = cpu->count++;
-        } else {
-            attempt = __atomic_fetch_add(&ac->match_attempt, 1, __ATOMIC_RELAXED);
         }
         if (attempt % ac->every_n) {
             STAT_ADD(stats->sampled_out, 1);
             return false;
         }
     }
-    if (ac->max_count) {
-        uint64_t previous = STAT_LOAD(stats->hits);
-        do {
-            if (previous >= ac->max_count) return false;
-            *hit = previous + 1;
-        } while (!__atomic_compare_exchange_n(&stats->hits, &previous, *hit, true,
-                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-        if (*hit == ac->max_count) {
-            uint32_t bit = UINT32_C(1) << ac->id;
-            __atomic_fetch_and(&active_anchors, ~bit, __ATOMIC_RELAXED);
-        }
-    } else {
-        *hit = __atomic_add_fetch(&stats->hits, 1, __ATOMIC_RELAXED);
-    }
-    return true;
+    return claim_hit(ac, hit);
 }
 
-static void append_registers(GString *json, const AnchorConfig *ac, uint64_t rip)
+static void append_registers(GString *json, const AnchorConfig *ac, const GuestContext *ctx)
 {
+    uint64_t rip = ctx->rip;
     if (!ac->dump_regs || !g_atomic_int_get(&regs_initialized)) return;
-    g_string_append_printf(json, ",\"regs\":{\"rip\":\"0x%llx\"", (unsigned long long)rip);
+    g_string_append(json, ",\"regs\":{\"rip\":");
+    json_hex_u64(json, rip);
     if (ac->selected_regs) {
         for (size_t i = 0; ac->selected_regs[i]; i++) {
             const char *name = ac->selected_regs[i];
@@ -2580,20 +3350,22 @@ static void append_registers(GString *json, const AnchorConfig *ac, uint64_t rip
             if (!strcmp(name, "rip")) continue;
             if (!strcmp(name, "ip")) val = rip & UINT16_MAX;
             else if (!strcmp(name, "eip")) val = rip & UINT32_MAX;
-            else if (!read_reg_u64(name, &val)) {
+            else if (!read_reg(ac->selected_entries[i], ctx->regs, &val)) {
                 g_string_append_printf(json, ",\"%s\":null", name);
                 continue;
             }
-            g_string_append_printf(json, ",\"%s\":\"0x%llx\"", name, (unsigned long long)val);
+            g_string_append(json, ",\"");
+            g_string_append(json, name);
+            g_string_append(json, "\":");
+            json_hex_u64(json, val);
         }
     } else {
         for (guint i = 0; i < dump_reg_list->len; i++) {
             RegEntry *re = g_ptr_array_index(dump_reg_list, i);
             uint64_t val;
-            if (!read_reg_entry_u64(re, &val)) continue;
-            g_string_append(json, ",\"");
-            append_json_escaped(json, re->name);
-            g_string_append_printf(json, "\":\"0x%llx\"", (unsigned long long)val);
+            if (!read_reg(re, ctx->regs, &val)) continue;
+            g_string_append(json, re->json_field);
+            json_hex_u64(json, val);
         }
     }
     g_string_append_c(json, '}');
@@ -2601,20 +3373,16 @@ static void append_registers(GString *json, const AnchorConfig *ac, uint64_t rip
 
 static void append_stack(GString *json, uint64_t rsp, size_t len)
 {
-    static const char hex[] = "0123456789abcdef";
     g_string_append_printf(json, ",\"stack\":{\"va\":\"0x%llx\",\"req_len\":%zu,\"hex\":\"",
                            (unsigned long long)rsp, len);
     size_t done = 0;
-    while (done < len && rsp <= UINT64_MAX - done) {
+    while (done < len && guest_range_valid(rsp, done + 1)) {
         uint64_t va = rsp + done;
         size_t left = PAGE_SIZE_FALLBACK - (va & (PAGE_SIZE_FALLBACK - 1));
         size_t n = MIN(left, len - done);
         GByteArray *buf = get_scratch_buffer();
         if (!qemu_plugin_read_memory_vaddr(va, buf, n) || buf->len < n) break;
-        for (size_t i = 0; i < n; i++) {
-            g_string_append_c(json, hex[buf->data[i] >> 4]);
-            g_string_append_c(json, hex[buf->data[i] & 15]);
-        }
+        append_hex_bytes(json, buf->data, n);
         done += n;
     }
     g_string_append_printf(json, "\",\"read_len\":%zu}", done);
@@ -2660,18 +3428,47 @@ static void free_range(gpointer ptr)
  * under the anchor's lock before accessing any mutable state. */
 static void update_watch_bounds(AnchorConfig *ac)
 {
-    uint64_t first = UINT64_MAX, last = 0;
+    uint64_t first = UINT64_MAX, last = 0, pages = 0;
     for (guint i = 0; i < ac->ranges->len; i++) {
         const WatchRange *r = g_ptr_array_index(ac->ranges, i);
         first = MIN(first, r->first);
         last = MAX(last, r->last);
+        /* A folded page number can admit extra candidates, never exclude
+         * a real match. A large range needs no per-page iteration. */
+        uint64_t start = r->first / PAGE_SIZE_FALLBACK;
+        uint64_t span = r->last / PAGE_SIZE_FALLBACK - start;
+        if (span >= 63) pages = UINT64_MAX;
+        else {
+            uint64_t bits = UINT64_MAX >> (63 - span);
+            pages |= (start & 63) ? rotl64(bits, start & 63) : bits;
+        }
     }
+    /* Publish a combined interval so unrelated accesses need no QEMU
+     * helpers and no per-anchor scan. Only range updates take this lock. */
+    g_mutex_lock(&watch_index_mutex);
     __atomic_store_n(&ac->watch_min, first, __ATOMIC_RELAXED);
     __atomic_store_n(&ac->watch_max, last, __ATOMIC_RELAXED);
     __atomic_store_n(&ac->watching, ac->ranges->len, __ATOMIC_RELAXED);
     uint32_t bit = UINT32_C(1) << ac->id;
-    if (ac->ranges->len) __atomic_fetch_or(&armed_watches, bit, __ATOMIC_RELEASE);
-    else __atomic_fetch_and(&armed_watches, ~bit, __ATOMIC_RELEASE);
+    for (uint64_t changed = ac->watch_pages ^ pages; changed; changed &= changed - 1) {
+        uint32_t *bucket = &watch_by_page[__builtin_ctzll(changed)];
+        __atomic_store_n(bucket, STAT_LOAD(*bucket) ^ bit, __ATOMIC_RELAXED);
+    }
+    ac->watch_pages = pages;
+    uint32_t mask = STAT_LOAD(armed_watches) & ~bit;
+    for (uint32_t rest = mask; rest; rest &= rest - 1) {
+        const AnchorConfig *other = &anchors[__builtin_ctz(rest)];
+        uint64_t low = STAT_LOAD(other->watch_min), high = STAT_LOAD(other->watch_max);
+        first = MIN(first, low);
+        last = MAX(last, high);
+    }
+    /* QEMU supplies at most 16 bytes per value. Include accesses starting
+     * just before a range, without wrapping at address zero. */
+    __atomic_store_n(&watched_min, first >= 15 ? first - 15 : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&watched_max, last, __ATOMIC_RELAXED);
+    if (ac->ranges->len) mask |= bit;
+    __atomic_store_n(&armed_watches, mask, __ATOMIC_RELEASE);
+    g_mutex_unlock(&watch_index_mutex);
 }
 
 static void disarm_watches(AnchorConfig *ac)
@@ -2697,6 +3494,9 @@ static void forget_vcpu_key(AnchorConfig *ac, unsigned vcpu)
             if (tables[t] == ac->frames) {
                 GPtrArray *frames = value;
                 __atomic_fetch_sub(&ac->pending, frames->len, __ATOMIC_RELAXED);
+            } else {
+                ChangeSample *sample = value;
+                g_queue_unlink(&ac->change_lru, &sample->link);
             }
             g_hash_table_iter_remove(&it);
         }
@@ -2721,7 +3521,7 @@ static void reset_child_state(void)
         for (int i = 0; i < num_anchors; i++) {
             AnchorConfig *ac = &anchors[i];
             discard_frames(ac);
-            if (ac->last_values) g_hash_table_remove_all(ac->last_values);
+            reset_changes(ac);
             disarm_watches(ac);
         }
         for (guint i = 0; trace_rings && i < trace_rings->len; i++) {
@@ -2742,12 +3542,12 @@ static void vcpu_exit_cb(unsigned vcpu, void *unused)
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
     if (trace_slots) {
-        TraceRing **slot = qemu_plugin_scoreboard_find(trace_slots, vcpu);
-        if (*slot) {
-            close_trace(*slot, "vcpu_exit");
+        TraceSlot *slot = qemu_plugin_scoreboard_find(trace_slots, vcpu);
+        if (slot->ring) {
+            close_trace(slot->ring, "vcpu_exit");
             g_mutex_lock(&trace_mutex);
-            g_ptr_array_remove_fast(trace_rings, *slot);
-            *slot = NULL;
+            g_ptr_array_remove_fast(trace_rings, slot->ring);
+            *slot = (TraceSlot){ 0 };
             g_mutex_unlock(&trace_mutex);
         }
     }
@@ -2758,6 +3558,7 @@ static void vcpu_exit_cb(unsigned vcpu, void *unused)
             forget_vcpu_key(ac, vcpu);
             if (ac->vcpu_attempt) {
                 VcpuAttempts *cpu = qemu_plugin_scoreboard_find(ac->vcpu_attempt, vcpu);
+                if (ac->simple_stride) STAT_ADD(ac->stats.eligible, cpu->visits);
                 *cpu = (VcpuAttempts){ 0 };
             }
         }
@@ -2778,7 +3579,7 @@ static FlowKey watch_key(const AnchorConfig *ac, const GuestContext *ctx, unsign
 static void read_watch_shadow(WatchRange *range, size_t len)
 {
     Capture c = { 0 };
-    bool any = capture_guest_memory(range->first, len, HOLES_ZERO, &c);
+    bool any = capture_guest_memory(range->first, len, HOLES_ZERO, &c, NULL, false);
     range->shadow = c.data ? c.data : g_try_malloc(len);
     if (range->shadow && (!any || c.unreadable)) {
         range->unknown = g_try_malloc((len + 7) / 8);
@@ -2792,7 +3593,14 @@ static void read_watch_shadow(WatchRange *range, size_t len)
                 size_t page = (pos + c.first_offset) / PAGE_SIZE_FALLBACK;
                 size_t end = MIN(len, (page + 1) * PAGE_SIZE_FALLBACK - c.first_offset);
                 if (c.unreadable[page / 8] & (1U << (page % 8))) {
-                    for (size_t i = pos; i < end; i++)
+                    size_t i = pos;
+                    while (i < end && (i & 7)) {
+                        range->unknown[i / 8] |= (uint8_t)(1U << (i % 8));
+                        i++;
+                    }
+                    size_t bytes = (end - i) / 8;
+                    memset(range->unknown + i / 8, 0xff, bytes);
+                    for (i += bytes * 8; i < end; i++)
                         range->unknown[i / 8] |= (uint8_t)(1U << (i % 8));
                 }
                 pos = end;
@@ -2807,7 +3615,7 @@ static void arm_watch(AnchorConfig *ac, const GuestContext *ctx, unsigned vcpu,
 {
     uint64_t va = 0, len = 0;
     bool valid = eval_expr(ac->watch, ctx, &va) && eval_expr(ac->watchlen, ctx, &len) &&
-                 len && va <= UINT64_MAX - (len - 1);
+                 guest_range_valid(va, len);
     FlowKey key = watch_key(ac, ctx, vcpu);
     g_mutex_lock(&ac->watch_mutex);
     for (guint i = 0; i < ac->ranges->len; i++) {
@@ -2847,8 +3655,8 @@ static void arm_watch(AnchorConfig *ac, const GuestContext *ctx, unsigned vcpu,
 
 static void append_hex(GString *json, const char *key, const uint8_t *bytes, size_t size)
 {
-    g_string_append_printf(json, ",\"%s\":\"", key);
-    for (size_t i = 0; i < size; i++) g_string_append_printf(json, "%02x", bytes[i]);
+    json_string_start(json, key);
+    append_hex_bytes(json, bytes, size);
     g_string_append_c(json, '"');
 }
 
@@ -2884,7 +3692,7 @@ static void observe_range(AnchorConfig *ac, const GuestContext *ctx, unsigned vc
         size_t count = (size_t)(MIN(end, r->last) - first + 1);
         uint64_t off = first - r->first;
         const uint8_t *data = bytes + (first - addr);
-        GString *json = g_string_new(NULL);
+        GString *json = g_string_sized_new(512);
         g_string_append_printf(json, "{\"event\":\"memory_access\",\"schema_version\":2,"
                 "\"ts\":%lld,\"anchor\":%d,\"hit\":%llu,\"generation\":%llu,\"vcpu\":%u,"
                 "\"watch_event\":%llu,\"access\":\"%s\",\"rip\":\"0x%llx\",\"cr3\":\"0x%llx\","
@@ -2928,6 +3736,12 @@ static void memory_access(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t ad
 {
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     uint32_t mask = __atomic_load_n(&armed_watches, __ATOMIC_ACQUIRE);
+    if (!mask || addr > STAT_LOAD(watched_max) || addr < STAT_LOAD(watched_min)) return;
+    unsigned page = (addr / PAGE_SIZE_FALLBACK) & 63;
+    uint32_t possible = STAT_LOAD(watch_by_page[page]);
+    if (G_UNLIKELY(addr % PAGE_SIZE_FALLBACK > PAGE_SIZE_FALLBACK - 16))
+        possible |= STAT_LOAD(watch_by_page[(page + 1) & 63]);
+    mask &= possible;
     if (!mask) return;
     unsigned shift = qemu_plugin_mem_size_shift(info);
     if (shift > 4) return;
@@ -2935,7 +3749,9 @@ static void memory_access(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t ad
     uint64_t end = addr > UINT64_MAX - (size - 1) ? UINT64_MAX : addr + (size - 1);
     bool store = qemu_plugin_mem_is_store(info);
     unsigned type = store ? QEMU_PLUGIN_MEM_W : QEMU_PLUGIN_MEM_R;
-    g_auto(GuestContext) ctx = { .rip = (uintptr_t)pc };
+    RegisterCache regs;
+    regs.valid = 0;
+    g_auto(GuestContext) ctx = { .regs = &regs, .rip = (uintptr_t)pc };
     bool resolved = false;
     uint8_t bytes[16] = { 0 };
     while (mask) {
@@ -2946,10 +3762,10 @@ static void memory_access(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t ad
             end < STAT_LOAD(ac->watch_min)) continue;
         if (!resolved) {
             if (!memory_bytes(info, bytes, size)) return;
-            resolve_guest_context(&ctx);
+            if (system_emulation || peb_cfg.enabled) resolve_guest_context(&ctx);
             resolved = true;
         }
-        if (ac->user_only && !is_user_mode()) continue;
+        if (ac->user_only && !is_user_mode(&regs)) continue;
         if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
         observe_range(ac, &ctx, vcpu, addr, end, size, store, bytes);
         if (control_fd >= 0) g_rw_lock_reader_unlock(&control_gate);
@@ -2957,7 +3773,8 @@ static void memory_access(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t ad
 }
 
 static WriteJob *capture_stream(AnchorConfig *ac, DumpStream *stream, const GuestContext *ctx,
-                                GString *json, unsigned int vcpu, uint64_t hit, gint64 ts)
+                                GString *json, unsigned int vcpu, uint64_t hit, gint64 ts,
+                                WriteJob *earlier)
 {
     WriteJob job = { .ac = ac, .cr3 = ctx->cr3, .hit = hit, .stream = stream, .pe = stream->pe,
                      .notify = ac->pause_on_hit, .json = json };
@@ -2986,8 +3803,7 @@ static WriteJob *capture_stream(AnchorConfig *ac, DumpStream *stream, const Gues
     if (!error) {
         g_string_append_printf(json, ",\"req_len\":%llu", (unsigned long long)len);
         job.req_len = (size_t)len;
-        if (!capture_guest_memory(job.va, job.req_len, ac->holes, &job.capture))
-            error = "read_memory_failed";
+        if (!share_sibling(&job, earlier) && !capture_payload(&job)) error = "read_memory_failed";
     }
     if (ac->page_map || job.capture.unreadable) append_page_map(json, &job.capture);
     if (error) {
@@ -3014,13 +3830,13 @@ static WriteJob *capture_stream(AnchorConfig *ac, DumpStream *stream, const Gues
 static WriteJob *prepare_dump(AnchorConfig *ac, const GuestContext *ctx, GString *json,
                               unsigned int vcpu, uint64_t hit, gint64 ts)
 {
-    WriteJob *root = capture_stream(ac, &ac->primary, ctx, json, vcpu, hit, ts);
+    WriteJob *root = capture_stream(ac, &ac->primary, ctx, json, vcpu, hit, ts, NULL);
     WriteJob *tail = root;
     for (guint i = 0; ac->dumps && i < ac->dumps->len; i++) {
         DumpStream *d = g_ptr_array_index(ac->dumps, i);
         GString *part = g_string_new(NULL);
         g_string_append_printf(part, "\"%s\":{\"name\":\"%s\"", d->name, d->name);
-        tail->next = capture_stream(ac, d, ctx, part, vcpu, hit, ts);
+        tail->next = capture_stream(ac, d, ctx, part, vcpu, hit, ts, root);
         tail = tail->next;
         root->total_bytes += tail->total_bytes;
     }
@@ -3031,74 +3847,78 @@ static void unlink_control_socket(void);
 
 static bool match_masked(const uint8_t buf[], const uint8_t sig[], const uint8_t mask[], size_t len);
 
-/* A prefix at a TB boundary is only a candidate. Check the bytes in the
- * executing address space, including the prefix, before counting a visit. */
-static bool verify_boundary(AnchorConfig *ac, uint64_t pc)
+/* Read the full range in the executing address space. Both a signature
+ * crossing a TB and an explicit VA/RVA guard can extend past a branch. */
+static bool verify_pattern(AnchorConfig *ac, uint64_t pc)
 {
-    STAT_ADD(ac->stats.boundary_checks, 1);
+    if (ac->expect) STAT_ADD(ac->stats.expect_checks, 1);
+    else STAT_ADD(ac->stats.boundary_checks, 1);
     GByteArray *buf = get_scratch_buffer();
-    if (pc > UINT64_MAX - (ac->sig_len - 1) ||
+    if (!guest_range_valid(pc, ac->sig_len) ||
         !qemu_plugin_read_memory_vaddr(pc, buf, ac->sig_len) || buf->len < ac->sig_len) {
-        STAT_ADD(ac->stats.boundary_unreadable, 1);
+        if (ac->expect) STAT_ADD(ac->stats.expect_unreadable, 1);
+        else STAT_ADD(ac->stats.boundary_unreadable, 1);
         return false;
     }
     if (!match_masked(buf->data, ac->sig, ac->mask, ac->sig_len)) {
-        STAT_ADD(ac->stats.boundary_mismatch, 1);
+        if (ac->expect) STAT_ADD(ac->stats.expect_mismatch, 1);
+        else STAT_ADD(ac->stats.boundary_mismatch, 1);
         return false;
     }
     return true;
 }
 
-static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned int vcpu)
+static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned vcpu, GuestContext *ctx)
 {
-    if (cs->verify_sig && !verify_boundary(ac, cs->insn_vaddr)) return;
-    g_auto(GuestContext) ctx = { .rip = cs->insn_vaddr };
     uint64_t hit;
     bool flow = ac->source || ac->target || ac->onchange;
     if (flow) g_mutex_lock(&flow_mutex);
-    bool accepted = select_hit(ac, vcpu, &ctx, &hit);
+    bool accepted = ac->simple_stride ? claim_hit(ac, &hit) : select_hit(ac, vcpu, ctx, &hit);
     if (accepted && ac->source && hit == ac->max_count) discard_frames(ac);
-    if (accepted && ac->target) arm_target(ac, &ctx, hit);
+    if (accepted && ac->target) {
+        resolve_guest_context(ctx); /* saved expressions may reference the module */
+        arm_target(ac, ctx, hit);
+    }
     if (flow) g_mutex_unlock(&flow_mutex);
     if (!accepted) return;
     gint64 ts = g_get_real_time();
-    if (!ac->needs_context) resolve_guest_context(&ctx);
+    if (!ctx->resolved) resolve_guest_context(ctx);
     uint64_t rsp = 0;
-    if (!read_reg_u64("rsp", &rsp)) read_reg_u64("esp", &rsp);
+    read_reg(reg_rsp, ctx->regs, &rsp);
     g_autoptr(GString) json = g_string_sized_new(ac->dump_regs ? 1024 : 384);
     g_string_append_printf(json,
         "{\"ts\":%lld,\"event\":\"anchor_hit\",\"schema_version\":2,\"anchor\":%u,"
         "\"hit\":%llu,\"vcpu\":%u,\"rip\":\"0x%llx\",\"tb_vaddr\":\"0x%llx\","
         "\"rsp\":\"0x%llx\",\"cr3\":\"0x%llx\"",
-        (long long)ts, cs->anchor_id, (unsigned long long)hit, vcpu,
-        (unsigned long long)ctx.rip, (unsigned long long)cs->tb_vaddr,
-        (unsigned long long)rsp, (unsigned long long)ctx.cr3);
+        (long long)ts, ac->id, (unsigned long long)hit, vcpu,
+        (unsigned long long)ctx->rip, (unsigned long long)cs->tb_vaddr,
+        (unsigned long long)rsp, (unsigned long long)ctx->cr3);
     if (ac->name) json_string(json, "name", ac->name);
     if (!system_emulation) g_string_append_printf(json, ",\"host_pid\":%d", (int)host_pid);
     if (control_path) g_string_append_printf(json, ",\"generation\":%llu",
                                              (unsigned long long)ac->generation);
     if (cs->disas) json_string(json, "disas", cs->disas);
     if (cs->symbol) json_string(json, "symbol", cs->symbol);
-    if (ctx.link_json) g_string_append(json, ctx.link_json->str);
-    if (ctx.input) {
+    if (ctx->link_json) g_string_append(json, ctx->link_json->str);
+    if (ctx->input) {
         g_string_append_printf(json, ",\"linked_anchor\":%d,\"linked_hit\":%llu,\"linked_generation\":%llu",
-                               ac->source->id, (unsigned long long)ctx.input->hit,
-                               (unsigned long long)ctx.input->generation);
+                               ac->source->id, (unsigned long long)ctx->input->hit,
+                               (unsigned long long)ctx->input->generation);
     }
     if (ac->onchange) {
-        g_string_append_printf(json, ",\"onchange\":\"0x%llx\"", (unsigned long long)ctx.current);
-        if (ctx.had_sample)
-            g_string_append_printf(json, ",\"previous_value\":\"0x%llx\"", (unsigned long long)ctx.before);
+        g_string_append_printf(json, ",\"onchange\":\"0x%llx\"", (unsigned long long)ctx->current);
+        if (ctx->had_sample)
+            g_string_append_printf(json, ",\"previous_value\":\"0x%llx\"", (unsigned long long)ctx->before);
     }
-    append_context(json, ac, &ctx);
-    if (ac->watch) arm_watch(ac, &ctx, vcpu, hit, json);
+    append_context(json, ac, ctx);
+    if (ac->watch) arm_watch(ac, ctx, vcpu, hit, json);
     if (ac->pause_on_hit) g_string_append(json, ",\"pause_requested\":true");
-    append_registers(json, ac, ctx.rip);
+    append_registers(json, ac, ctx);
     if (ac->stack_bytes) append_stack(json, rsp, ac->stack_bytes);
-    if (ac->callstack) append_callstack(json, &ctx, rsp, ac->callstack);
-    if (ac->history || ac->history_after) capture_history(json, ac, &ctx, vcpu, hit);
+    if (ac->callstack) append_callstack(json, ctx, rsp, ac->callstack);
+    if (ac->history || ac->history_after) capture_history(json, ac, ctx, vcpu, hit);
 
-    WriteJob *job = (ac->dumpva || ac->dumps) ? prepare_dump(ac, &ctx, json, vcpu, hit, ts) : NULL;
+    WriteJob *job = (ac->dumpva || ac->dumps) ? prepare_dump(ac, ctx, json, vcpu, hit, ts) : NULL;
     bool sync = ac->pause_on_hit || ac->exit_on_hit;
     if (job) {
         job->json = g_steal_pointer(&json);
@@ -3120,22 +3940,90 @@ static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned in
     }
 }
 
-static void on_anchor_exec(unsigned int vcpu_index, void *udata)
+/* For an unfiltered stride every verified visit is eligible. Unlimited
+ * per-vCPU sites count in TCG. Finite sites check the global limit before
+ * counting, even on TBs cached before another vCPU exhausted the anchor. */
+static bool stride_due(AnchorConfig *ac, unsigned vcpu, bool counted_inline)
+{
+    if (!ac->vcpu_attempt) {
+        if (__atomic_fetch_add(&ac->stats.eligible, 1, __ATOMIC_RELAXED) % ac->every_n)
+            return false;
+    } else {
+        VcpuAttempts *cpu = qemu_plugin_scoreboard_find(ac->vcpu_attempt, vcpu);
+        if (!counted_inline) {
+            cpu->visits++;
+            cpu->count++;
+        }
+        if (cpu->count != 1) return false;
+        /* Unsigned wrap brings it back to 1 after exactly N visits. */
+        cpu->count = 1 - ac->every_n;
+    }
+    /* A selected visit can lose a race to claim the last hit. Account for
+     * selections separately so a lost race is not reported as a skip. */
+    if (ac->max_count) STAT_ADD(ac->stride_selected, 1);
+    return true;
+}
+
+/* Each instruction owns one callback, in configuration order. Register
+ * values and the loader snapshot are shared only for this execution. Flow
+ * state, predicates, sample counters and dump ownership stay per anchor. */
+static void on_anchor_exec(unsigned vcpu, void *udata)
 {
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     const CallsiteData *cs = udata;
-    uint32_t bit = UINT32_C(1) << cs->anchor_id;
-    if (!(STAT_LOAD(active_anchors) & bit)) return;
-    AnchorConfig *ac = &anchors[cs->anchor_id];
-    if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
-    if (ac->diff != DIFF_OFF) g_mutex_lock(&ac->diff_mutex);
-    if (STAT_LOAD(active_anchors) & bit) {
-        gint64 start = g_get_monotonic_time();
-        execute_anchor(ac, cs, vcpu_index);
-        STAT_ADD(ac->stats.exec_us, g_get_monotonic_time() - start);
+    uint32_t mask = cs->matches;
+    bool single = !(mask & (mask - 1));
+    if (!(STAT_LOAD(active_anchors) & mask)) goto inactive;
+    if (single) {
+        AnchorConfig *ac = &anchors[__builtin_ctz(mask)];
+        if (ac->simple_stride) {
+            if (cs->verify && !verify_pattern(ac, cs->insn_vaddr)) return;
+            if (!stride_due(ac, vcpu, !cs->verify && !ac->max_count)) return;
+        }
     }
-    if (ac->diff != DIFF_OFF) g_mutex_unlock(&ac->diff_mutex);
+    if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
+    RegisterCache regs;
+    regs.valid = 0;
+    GuestContext ctx = { .regs = &regs, .rip = cs->insn_vaddr };
+    do {
+        unsigned id = (unsigned)__builtin_ctz(mask);
+        uint32_t bit = UINT32_C(1) << id;
+        mask &= mask - 1;
+        /* A previous anchor on this very instruction can arm a later one. */
+        if (!(STAT_LOAD(active_anchors) & bit)) continue;
+        AnchorConfig *ac = &anchors[id];
+        bool boundary = cs->verify & bit;
+        if (!single && ac->simple_stride) {
+            if (boundary && !verify_pattern(ac, ctx.rip)) continue;
+            if (!stride_due(ac, vcpu, false)) continue;
+        }
+        if (ac->diff != DIFF_OFF) g_mutex_lock(&ac->diff_mutex);
+        if (STAT_LOAD(active_anchors) & bit) {
+            gint64 start = g_get_monotonic_time();
+            if (ac->simple_stride || !boundary || verify_pattern(ac, ctx.rip))
+                execute_anchor(ac, cs, vcpu, &ctx);
+            gint64 elapsed = g_get_monotonic_time() - start;
+            if (elapsed) STAT_ADD(ac->stats.exec_us, elapsed);
+        }
+        if (ac->diff != DIFF_OFF) g_mutex_unlock(&ac->diff_mutex);
+        if (mask && ac->pause_on_hit) {
+            clear_guest_context(&ctx);
+            regs.valid = 0;
+            ctx = (GuestContext){ .regs = &regs, .rip = cs->insn_vaddr };
+        } else if (mask && (ac->source || ac->target || ac->onchange)) {
+            clear_hit_state(&ctx);
+        }
+    } while (mask);
+    clear_guest_context(&ctx);
     if (control_fd >= 0) g_rw_lock_reader_unlock(&control_gate);
+    if (STAT_LOAD(active_anchors) & cs->matches) return;
+inactive:
+    /* Only the owning vCPU writes its slot. Other vCPUs retire this same
+     * cached callback when they next see the global limit was reached. */
+    if (single) {
+        AnchorConfig *ac = &anchors[__builtin_ctz(cs->matches)];
+        if (ac->exhausted) qemu_plugin_u64_set(qemu_plugin_scoreboard_u64(ac->exhausted), vcpu, 1);
+    }
 }
 
 static void free_callsite_data(gpointer data)
@@ -3153,25 +4041,34 @@ static bool match_masked(
     const uint8_t mask[],
     size_t len)
 {
-    for (size_t i = 0; i < len; i++) {
-        if ((buf[i] & mask[i]) != sig[i]) {
-            return false;
-        }
+    while (len >= sizeof(uint64_t)) {
+        uint64_t word, pattern, bits;
+        memcpy(&word, buf, sizeof(word));
+        memcpy(&pattern, sig, sizeof(pattern));
+        memcpy(&bits, mask, sizeof(bits));
+        if ((word & bits) != pattern) return false;
+        buf += sizeof(word);
+        sig += sizeof(pattern);
+        mask += sizeof(bits);
+        len -= sizeof(word);
     }
+    for (size_t i = 0; i < len; i++)
+        if ((buf[i] & mask[i]) != sig[i]) return false;
     return true;
 }
 
 static guint callsite_hash(gconstpointer key)
 {
     const CallsiteData *site = key;
-    return (guint)(site->insn_vaddr * 31 + site->tb_vaddr) ^ site->anchor_id;
+    uint64_t h = (site->insn_vaddr * UINT64_C(0x9e3779b185ebca87)) ^ site->tb_vaddr;
+    return (guint)(h ^ (h >> 32)) ^ site->matches;
 }
 
 static gboolean same_callsite(gconstpointer first, gconstpointer second)
 {
     const CallsiteData *left = first, *right = second;
-    return left->anchor_id == right->anchor_id && left->insn_vaddr == right->insn_vaddr &&
-           left->tb_vaddr == right->tb_vaddr && left->verify_sig == right->verify_sig &&
+    return left->matches == right->matches && left->insn_vaddr == right->insn_vaddr &&
+           left->tb_vaddr == right->tb_vaddr && left->verify == right->verify &&
            left->size == right->size &&
            memcmp(left->bytes, right->bytes, left->size) == 0;
 }
@@ -3186,8 +4083,14 @@ static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, ui
                                 uint32_t active, const uint8_t *bytes, size_t available)
 {
     uint32_t candidates = by_address[addr & 255];
-    if (available) candidates |= by_first_byte[bytes[0]];
+    if (available) {
+        uint32_t sigs = by_first_byte[bytes[0]];
+        if (available > 1) sigs &= by_second_byte[bytes[1]];
+        candidates |= sigs;
+    }
     candidates &= active;
+    if (!candidates) return;
+    CallsiteData key = { .insn_vaddr = addr, .tb_vaddr = tb_addr };
     while (candidates) {
         unsigned index = (unsigned)__builtin_ctz(candidates);
         candidates &= candidates - 1;
@@ -3204,19 +4107,45 @@ static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, ui
             continue;
         }
 
-        CallsiteData key = { .anchor_id = index, .insn_vaddr = addr, .tb_vaddr = tb_addr };
-        key.verify_sig = anchor->use_sig && available < anchor->sig_len;
+        uint32_t bit = UINT32_C(1) << index;
+        key.matches |= bit;
+        if (anchor->use_sig && available < anchor->sig_len) key.verify |= bit;
+    }
+    if (!key.matches) return;
+    if (available) {
+        size_t size = qemu_plugin_insn_size(insn);
+        key.size = MIN(MIN(size, available), sizeof(key.bytes));
+        memcpy(key.bytes, bytes, key.size);
+    } else {
         key.size = qemu_plugin_insn_data(insn, key.bytes, sizeof(key.bytes));
-        g_mutex_lock(&callsite_mutex);
-        CallsiteData *site = g_hash_table_lookup(callsite_pool, &key);
-        if (!site) {
-            site = g_new(CallsiteData, 1);
-            *site = key;
-            site->disas = qemu_plugin_insn_disas(insn);
-            site->symbol = g_strdup(qemu_plugin_insn_symbol(insn));
-            g_hash_table_insert(callsite_pool, site, site);
-        }
-        g_mutex_unlock(&callsite_mutex);
+    }
+    g_mutex_lock(&callsite_mutex);
+    CallsiteData *site = g_hash_table_lookup(callsite_pool, &key);
+    if (!site) {
+        site = g_new(CallsiteData, 1);
+        *site = key;
+        site->disas = qemu_plugin_insn_disas(insn);
+        site->symbol = g_strdup(qemu_plugin_insn_symbol(insn));
+        g_hash_table_insert(callsite_pool, site, site);
+    }
+    g_mutex_unlock(&callsite_mutex);
+    const AnchorConfig *only = !(key.matches & (key.matches - 1)) ?
+                               &anchors[__builtin_ctz(key.matches)] : NULL;
+    if (only && only->simple_stride && only->vcpu_attempt && !only->max_count && !key.verify) {
+        qemu_plugin_u64 count = qemu_plugin_scoreboard_u64_in_struct(
+            only->vcpu_attempt, VcpuAttempts, count);
+        qemu_plugin_u64 visits = qemu_plugin_scoreboard_u64_in_struct(
+            only->vcpu_attempt, VcpuAttempts, visits);
+        qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(insn, QEMU_PLUGIN_INLINE_ADD_U64,
+                                                            visits, 1);
+        qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(insn, QEMU_PLUGIN_INLINE_ADD_U64,
+                                                            count, 1);
+        qemu_plugin_register_vcpu_insn_exec_cond_cb(insn, on_anchor_exec, QEMU_PLUGIN_CB_R_REGS,
+                                                   QEMU_PLUGIN_COND_EQ, count, 1, site);
+    } else if (only && only->exhausted) {
+        qemu_plugin_register_vcpu_insn_exec_cond_cb(insn, on_anchor_exec, QEMU_PLUGIN_CB_R_REGS,
+            QEMU_PLUGIN_COND_EQ, qemu_plugin_scoreboard_u64(only->exhausted), 0, site);
+    } else {
         qemu_plugin_register_vcpu_insn_exec_cb(insn, on_anchor_exec, QEMU_PLUGIN_CB_R_REGS, site);
     }
 }
@@ -3227,6 +4156,14 @@ typedef struct {
     size_t offset;
 } InsnInfo;
 
+/* Install on cached code too, even if the range is not armed yet. */
+static void instrument_watch(struct qemu_plugin_insn *insn, uint64_t addr)
+{
+    qemu_plugin_register_vcpu_mem_cb(insn, memory_access,
+        system_emulation || peb_cfg.enabled ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS,
+        (enum qemu_plugin_mem_rw)watch_types, (void *)(uintptr_t)addr);
+}
+
 static void scan_signatures(struct qemu_plugin_tb *tb, size_t count, uint64_t tb_addr, uint32_t active)
 {
     InsnInfo stack_info[STACK_TB_INSNS];
@@ -3235,24 +4172,25 @@ static void scan_signatures(struct qemu_plugin_tb *tb, size_t count, uint64_t tb
     g_autofree uint8_t *heap_bytes = count > STACK_TB_INSNS ? g_malloc_n(count, 16) : NULL;
     InsnInfo *info = heap_info ? heap_info : stack_info;
     uint8_t *bytes = heap_bytes ? heap_bytes : stack_bytes;
-    size_t first = 0, used = 0;
-    for (size_t index = 0; index < count; index++) {
-        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, index);
-        uint64_t addr = qemu_plugin_insn_vaddr(insn);
-        if (index > first && addr != info[first].addr + used) {
-            for (size_t pos = first; pos < index; pos++) {
-                register_candidates(info[pos].insn, info[pos].addr, tb_addr, active,
-                                    bytes + info[pos].offset, used - info[pos].offset);
-            }
-            first = index;
-            used = 0;
+    size_t pending = 0, used = 0;
+    uint64_t next = 0;
+    for (size_t i = 0; i <= count; i++) {
+        struct qemu_plugin_insn *insn = i < count ? qemu_plugin_tb_get_insn(tb, i) : NULL;
+        uint64_t addr = insn ? qemu_plugin_insn_vaddr(insn) : 0;
+        if (!insn || addr != next) {
+            /* Never join bytes across a noncontiguous translation. */
+            for (size_t j = 0; j < pending; j++)
+                register_candidates(info[j].insn, info[j].addr, tb_addr, active,
+                                    bytes + info[j].offset, used - info[j].offset);
+            if (!insn) break;
+            pending = used = 0;
         }
-        info[index] = (InsnInfo){ insn, addr, used };
-        used += qemu_plugin_insn_data(insn, bytes + used, 16);
-    }
-    for (size_t pos = first; pos < count; pos++) {
-        register_candidates(info[pos].insn, info[pos].addr, tb_addr, active,
-                            bytes + info[pos].offset, used - info[pos].offset);
+        if (watch_types) instrument_watch(insn, addr);
+        size_t size = qemu_plugin_insn_data(insn, bytes + used, 16);
+        uint32_t possible = by_address[addr & 255] | (size ? by_first_byte[bytes[used]] : 0);
+        if (possible & active) info[pending++] = (InsnInfo){ insn, addr, used };
+        next = addr + size;
+        used += size;
     }
 }
 
@@ -3264,29 +4202,28 @@ static void vcpu_tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
     uint32_t active = control_fd >= 0 ? configured_anchors : (STAT_LOAD(active_anchors) | linked_targets);
     if (!active && !trace_size && !watch_types) return;
     uint64_t tb_addr = qemu_plugin_tb_vaddr(tb);
-    if (trace_size)
-        qemu_plugin_register_vcpu_tb_exec_cb(tb, record_tb,
-            system_emulation ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, (void *)(uintptr_t)tb_addr);
-    size_t count = qemu_plugin_tb_n_insns(tb);
-    if (watch_types) {
-        /* Install on cached code too, even if the range is not armed yet. */
-        for (size_t i = 0; i < count; i++) {
-            struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
-            qemu_plugin_register_vcpu_mem_cb(insn, memory_access, QEMU_PLUGIN_CB_R_REGS,
-                (enum qemu_plugin_mem_rw)watch_types, (void *)(uintptr_t)qemu_plugin_insn_vaddr(insn));
+    if (trace_size) {
+        enum qemu_plugin_cb_flags flags = system_emulation ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS;
+        if (trace_always) {
+            qemu_plugin_register_vcpu_tb_exec_cb(tb, record_tb, flags, (void *)(uintptr_t)tb_addr);
+        } else {
+            qemu_plugin_register_vcpu_tb_exec_cond_cb(tb, record_tb, flags,
+                history_anchors ? QEMU_PLUGIN_COND_EQ : QEMU_PLUGIN_COND_NE,
+                qemu_plugin_scoreboard_u64(trace_slots), 0, (void *)(uintptr_t)tb_addr);
         }
     }
-    if (!active) return;
+    if (!active && !watch_types) return;
+    size_t count = qemu_plugin_tb_n_insns(tb);
     if (active & signature_anchors) {
         scan_signatures(tb, count, tb_addr, active);
         return;
     }
-    for (size_t index = 0; index < count; index++) {
-        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, index);
+    for (size_t i = 0; i < count; i++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         uint64_t addr = qemu_plugin_insn_vaddr(insn);
-        if (by_address[addr & 255] & active) {
+        if (watch_types) instrument_watch(insn, addr);
+        if (by_address[addr & 255] & active)
             register_candidates(insn, addr, tb_addr, active, NULL, 0);
-        }
     }
 }
 
@@ -3295,6 +4232,11 @@ static void index_anchor(AnchorConfig *anchor)
     if (anchor->source || anchor->onchange || anchor->watch_thread || anchor->every_per_vcpu)
         thread_state = true;
     uint32_t bit = UINT32_C(1) << anchor->id;
+    if (anchor->history) {
+        history_anchors |= bit;
+        if (control_path || anchor->source || (anchor->enabled && !anchor->max_count))
+            trace_always = true;
+    }
     if (anchor->history || anchor->history_after)
         trace_size = MAX(trace_size, MAX(anchor->history, anchor->history_after) + 1);
     if (anchor->watch) {
@@ -3307,12 +4249,18 @@ static void index_anchor(AnchorConfig *anchor)
     if (anchor->source) anchor->frames = g_hash_table_new_full(flow_hash, flow_equal, g_free,
                                                               (GDestroyNotify)g_ptr_array_unref);
     if (anchor->onchange) anchor->last_values = g_hash_table_new_full(flow_hash, flow_equal,
-                                                                      g_free, g_free);
+                                                                      NULL, g_free);
     if (anchor->use_va || anchor->use_rva) {
         uint64_t address = anchor->use_rva ? anchor->target_rva : anchor->target_va;
         by_address[address & 255] |= bit;
     } else {
         signature_anchors |= bit;
+        if (anchor->sig_len > 1 && anchor->mask[1]) {
+            by_second_byte[anchor->sig[1]] |= bit;
+        } else {
+            for (size_t byte = 0; byte < G_N_ELEMENTS(by_second_byte); byte++)
+                by_second_byte[byte] |= bit;
+        }
         if (anchor->mask[0]) {
             by_first_byte[anchor->sig[0]] |= bit;
         } else {
@@ -3321,6 +4269,11 @@ static void index_anchor(AnchorConfig *anchor)
             }
         }
     }
+    anchor->simple_stride = anchor->every_n > 1 && anchor->max_count != 1 && !control_path &&
+        !anchor->condition && !anchor->needs_context && !anchor->after_sec && !anchor->expect &&
+        !(anchor->user_only && system_emulation);
+    if (!control_path && !anchor->source && anchor->max_count)
+        anchor->exhausted = qemu_plugin_scoreboard_new(sizeof(uint64_t));
     if (anchor->every_per_vcpu && anchor->every_n > 1) {
         anchor->vcpu_attempt = qemu_plugin_scoreboard_new(sizeof(VcpuAttempts));
     }
@@ -3342,6 +4295,8 @@ static const char *explain_anchor(const AnchorConfig *ac)
     if (STAT_LOAD(s->sampled_out)) return "sampled_out";
     if (STAT_LOAD(s->cond_eval_errors)) return "condition_unreadable";
     if (STAT_LOAD(s->cond_rejected)) return "condition_false";
+    if (STAT_LOAD(s->expect_unreadable)) return "expected_bytes_unreadable";
+    if (STAT_LOAD(s->expect_mismatch)) return "expected_bytes_mismatch";
     if (STAT_LOAD(s->tid_filtered)) return "tid_mismatch";
     if (STAT_LOAD(s->pid_filtered)) return "pid_mismatch";
     if (STAT_LOAD(s->rva_filtered)) return "rva_mismatch";
@@ -3360,6 +4315,9 @@ static void append_statistics(GString *json, uint32_t mask)
     if (running) g_mutex_lock(&writer_mutex);
     uint64_t queued = writer_bytes, peak = writer_peak_bytes;
     if (running) g_mutex_unlock(&writer_mutex);
+    g_string_append_printf(json, ",\"dedup_entries\":%llu,\"dedup_evictions\":%llu",
+                           (unsigned long long)STAT_LOAD(dedup_entries),
+                           (unsigned long long)STAT_LOAD(dedup_evictions));
     g_string_append_printf(json, ",\"peb_walks\":%llu,\"queue_bytes\":%llu,"
                            "\"queue_peak_bytes\":%llu,\"anchors\":[",
                            (unsigned long long)STAT_LOAD(peb_walk_total),
@@ -3381,6 +4339,11 @@ static void append_statistics(GString *json, uint32_t mask)
         EMIT_STAT(boundary_checks);
         EMIT_STAT(boundary_mismatch);
         EMIT_STAT(boundary_unreadable);
+        if (ac->expect) {
+            EMIT_STAT(expect_checks);
+            EMIT_STAT(expect_mismatch);
+            EMIT_STAT(expect_unreadable);
+        }
         EMIT_STAT(time_filtered);
         EMIT_STAT(privilege_filtered);
         EMIT_STAT(module_filtered);
@@ -3412,6 +4375,8 @@ static void append_statistics(GString *json, uint32_t mask)
         EMIT_STAT(stored);
         EMIT_STAT(duplicates);
         EMIT_STAT(bytes_read);
+        EMIT_STAT(bytes_reused);
+        EMIT_STAT(compact_captures);
         EMIT_STAT(bytes_stored);
         EMIT_STAT(exec_us);
         EMIT_STAT(processing_us);
@@ -3476,8 +4441,7 @@ static char *run_control_command(char *line)
                 }
                 ac->generation++;
                 ac->stats = (AnchorStats){ 0 };
-                ac->match_attempt = 0;
-                if (ac->last_values) g_hash_table_remove_all(ac->last_values);
+                reset_changes(ac);
                 discard_frames(ac);
                 discard_frames(ac->target);
                 reset_stream(&ac->primary);
@@ -3614,6 +4578,7 @@ static void free_config(void)
         g_free(anchor->module);
         g_free(anchor->process);
         g_strfreev(anchor->selected_regs);
+        g_free(anchor->selected_entries);
         g_clear_pointer(&anchor->values, g_ptr_array_unref);
         clear_stream(&anchor->primary);
         g_clear_pointer(&anchor->dumps, g_ptr_array_unref);
@@ -3640,6 +4605,9 @@ static void free_config(void)
     }
     g_clear_pointer(&notify_sock_path, g_free);
     g_clear_pointer(&control_path, g_free);
+#ifdef ANCHOR_WITH_OPENSSL
+    if (crypto.handle) dlclose(crypto.handle);
+#endif
 }
 
 static void plugin_atexit_cb(void *userdata)
@@ -3671,11 +4639,26 @@ static void plugin_atexit_cb(void *userdata)
     g_autoptr(GString) exit_json = g_string_new("{\"event\":\"plugin_exit\",\"schema_version\":2,"
                                                "\"status\":\"graceful\"");
     if (!system_emulation) g_string_append_printf(exit_json, ",\"host_pid\":%d", (int)host_pid);
+    /* Retired vCPUs have already contributed their totals. Include the
+     * final partial stride of every live vCPU before publishing statistics. */
+    for (int i = 0; i < num_anchors; i++) {
+        AnchorConfig *ac = &anchors[i];
+        if (!ac->simple_stride) continue;
+        if (ac->vcpu_attempt) {
+            qemu_plugin_u64 visits = qemu_plugin_scoreboard_u64_in_struct(
+                ac->vcpu_attempt, VcpuAttempts, visits);
+            ac->stats.eligible += qemu_plugin_u64_sum(visits);
+        }
+        ac->stats.candidates = ac->stats.eligible;
+        ac->stats.sampled_out = ac->stats.eligible -
+                                (ac->max_count ? ac->stride_selected : ac->stats.hits);
+    }
     append_statistics(exit_json, configured_anchors);
     g_string_append_c(exit_json, '}');
     __atomic_store_n(&active_anchors, 0, __ATOMIC_RELAXED);
     for (int a = 0; a < num_anchors; a++) {
         if (anchors[a].vcpu_attempt) qemu_plugin_scoreboard_free(anchors[a].vcpu_attempt);
+        if (anchors[a].exhausted) qemu_plugin_scoreboard_free(anchors[a].exhausted);
     }
     log_json_line(exit_json->str);
 
@@ -3875,7 +4858,7 @@ static bool global_key(const char *key)
 {
     static const char *const other[] = {
         "out", "dumpdir", "sock", "control", "report", "report_bytes",
-        "guest_bits", "peb_ttl", "queue_bytes",
+        "guest_bits", "peb_ttl", "queue_bytes", "dedup_entries",
         "history_bytes", "write_retries", "retry_ms", "zstd_level", NULL
     };
     for (size_t i = 0; i < G_N_ELEMENTS(global_flags); i++)
@@ -3938,7 +4921,8 @@ static bool parse_global(const char *key, const char *val)
     for (size_t i = 0; i < G_N_ELEMENTS(global_flags); i++)
         if (!strcmp(key, global_flags[i].key)) return parse_bool_opt(val, global_flags[i].value);
     for (size_t i = 0; i < G_N_ELEMENTS(offsets); i++) {
-        if (!strcmp(key, offsets[i].key)) return parse_u64_opt(val, offsets[i].value);
+        if (!strcmp(key, offsets[i].key))
+            return parse_u64_opt(val, offsets[i].value) && *offsets[i].value <= UINT32_MAX;
     }
     if (!strcmp(key, "dumpdir")) replace_string(&dump_dir, val);
     else if (!strcmp(key, "out")) replace_string(&log_path, val);
@@ -3959,6 +4943,8 @@ static bool parse_global(const char *key, const char *val)
         double seconds;
         if (!parse_double_opt(val, &seconds) || seconds * 1e6 >= 0x1p63) return false;
         peb_cfg.ttl_us = (gint64)(seconds * 1e6);
+    } else if (!strcmp(key, "dedup_entries")) {
+        return parse_u64_opt(val, &dedup_limit);
     } else if (!strcmp(key, "queue_bytes")) {
         return parse_size(val, &queue_bytes_limit);
     } else if (!strcmp(key, "history_bytes")) {
@@ -4043,9 +5029,11 @@ static bool parse_named_dump(AnchorConfig *ac, const char *key, const char *val)
 
 static bool parse_anchor_option(AnchorConfig *ac, const char *key, const char *val)
 {
-    if (!strcmp(key, "sig")) {
-        if (!parse_sig_hex(val, ac->sig, ac->mask, &ac->sig_len)) return false;
-        ac->use_sig = true;
+    if (!strcmp(key, "sig") || !strcmp(key, "expect")) {
+        if (ac->use_sig || ac->expect ||
+            !parse_sig_hex(val, ac->sig, ac->mask, &ac->sig_len)) return false;
+        ac->use_sig = !strcmp(key, "sig");
+        ac->expect = !ac->use_sig;
     } else if (!strcmp(key, "cross_tb")) {
         return parse_bool_opt(val, &ac->cross_tb);
     } else if (!strcmp(key, "va")) {
@@ -4196,7 +5184,9 @@ static bool validate_anchor(AnchorConfig *ac)
     ac->primary.address = ac->dumpva;
     ac->primary.length = ac->dumplen;
     ac->primary.pe = ac->mode == MODE_PE;
-    ac->needs_context = ac->module || ac->process || ac->pid || ac->tid || needs_guest_context(ac->condition);
+    ac->checks_modules = ac->module || ac->process || needs_guest_context(ac->condition) ||
+                         needs_guest_context(ac->onchange);
+    ac->needs_context = ac->pid || ac->tid || ac->checks_modules;
     if (!peb_cfg.enabled) {
         bool flow_peb = needs_guest_context(ac->onchange) || needs_guest_context(ac->watch) ||
                         needs_guest_context(ac->watchlen);
@@ -4450,6 +5440,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
 {
     system_emulation = info->system_emulation;
     if (!strcmp(info->target_name, "i386")) {
+        guest_max_addr = UINT32_MAX;
         apply_guest_bits_preset(32);
     } else if (strcmp(info->target_name, "x86_64")) {
         fprintf(stderr, "[anchor] Unsupported target: %s\n", info->target_name);
@@ -4477,11 +5468,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
     for (int index = 0; index < num_anchors; index++) {
         AnchorConfig *anchor = &anchors[index];
         index_anchor(anchor);
-        if (dedup_enabled) {
+        if (dedup_enabled && anchor->max_count != 1) {
             for (guint n = 0; n <= (anchor->dumps ? anchor->dumps->len : 0); n++) {
                 DumpStream *d = n ? g_ptr_array_index(anchor->dumps, n - 1) : &anchor->primary;
-                if (d->address) d->seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                                               free_stored_dump);
+                if (d->address) d->seen = g_hash_table_new_full(dump_key_hash, same_dump_key,
+                                                               NULL, free_stored_dump);
             }
         }
         if ((anchor->dumpva || anchor->dumps) && !anchor->pause_on_hit && !anchor->exit_on_hit)
@@ -4489,7 +5480,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
     }
     if (trace_size) {
         trace_rings = g_ptr_array_new_with_free_func(g_free);
-        trace_slots = qemu_plugin_scoreboard_new(sizeof(TraceRing *));
+        trace_slots = qemu_plugin_scoreboard_new(sizeof(TraceSlot));
     }
     if (trace_slots || thread_state) qemu_plugin_register_vcpu_exit_cb(id, vcpu_exit_cb, NULL);
     if (opt_async_write && needs_writer && !opt_fsync_every && queue_bytes_limit) {

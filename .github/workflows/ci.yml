@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   integration:
-    name: ${{ matrix.compiler }} · zstd ${{ matrix.zstd }}
+    name: ${{ matrix.compiler }} · zstd ${{ matrix.zstd }} · libcrypto ${{ matrix.openssl }}
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     timeout-minutes: 15
@@ -19,15 +19,17 @@ jobs:
         include:
           - compiler: gcc
             zstd: 'ON'
+            openssl: 'ON'
             browser: 'ON'
           - compiler: clang
             zstd: 'OFF'
+            openssl: 'OFF'
             browser: 'OFF'
     steps:
       - name: Install build tools and QEMU
         run: |
           pacman -Syu --noconfirm --needed git gcc clang binutils cmake ninja pkgconf \
-            glib2 python nodejs zstd qemu-common qemu-system-x86 qemu-system-x86-firmware qemu-user
+            glib2 python nodejs zstd openssl qemu-common qemu-system-x86 qemu-system-x86-firmware qemu-user
       - name: Install Firefox for the offline viewer test
         if: matrix.browser == 'ON'
         run: pacman -S --noconfirm --needed firefox
@@ -39,7 +41,8 @@ jobs:
           CC: ${{ matrix.compiler }}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DANCHOR_WITH_ZSTD=${{ matrix.zstd }} -DANCHOR_TEST_BROWSER=${{ matrix.browser }}
+            -DANCHOR_WITH_ZSTD=${{ matrix.zstd }} -DANCHOR_WITH_OPENSSL=${{ matrix.openssl }} \
+            -DANCHOR_TEST_BROWSER=${{ matrix.browser }}
           cmake --build build
       - name: Check examples and run both QEMU test suites
         run: |

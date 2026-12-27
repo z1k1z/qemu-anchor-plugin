@@ -1,4 +1,4 @@
-# Eight consecutive samples of the same, already initialized 16 MiB buffer.
+# Eight samples of a 16 MiB buffer, optionally changing one byte per visit.
 .global _start
 .text
 _start:
@@ -11,6 +11,12 @@ _start:
 test_marker:
     nop
     xchg %bx,%bx
+    .ifdef CHANGE_FIRST
+    movb %cl, (%rdi)
+    .endif
+    .ifdef CHANGE_LAST
+    movb %cl, 0xffffff(%rdi)
+    .endif
     dec %ecx
     jnz test_marker
     mov $60, %eax

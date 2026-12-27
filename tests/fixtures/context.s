@@ -170,6 +170,80 @@ long_mode:
 user:
     mov $0x29000, %edx
     mov $0x51000, %eax
+    .ifdef MANY_MODULES
+    # Put 384 entries in *descending* address order between host and demo.
+    # The last entry remains linked when the entire middle segment goes away.
+    mov $0x60000,%edi
+    mov $0x6000,%ecx             # 384 entries of 256 bytes, in dwords
+    xor %eax,%eax
+    rep stosl
+    mov $0x60000,%edi
+    mov $0x800000,%ebx
+    mov $384,%ecx
+1:
+    lea 0x100(%edi),%eax
+    mov %eax,(%edi)
+    mov %ebx,base_off(%edi)
+    movl $0x2000,size_off(%edi)
+    movl $0x00120010,name_off(%edi)
+    movl $0x24000,name_off+width(%edi)
+    sub $0x2000,%ebx
+    mov %eax,%edi
+    loop 1b
+    movl $0x23100,-0x100(%edi)
+    movl $0x60000,0x23000
+    movl $0x23200,0x23100
+    movl $0x23200,head+width
+    mov $0x31000,%eax
+    .macro twice
+    .ifdef LONG_MODE
+    call *%rax
+    call *%rax
+    .else
+    call *%eax
+    call *%eax
+    .endif
+    .endm
+    twice
+    movl $0x23200,0x23000
+    twice
+    movl $0x60000,0x23000
+    twice
+    jmp done
+    .endif
+    .ifdef MUTATE_LIST
+    # Keep both ends of the list and the address space unchanged. Only the
+    # middle entry or its contents change. Detached nodes remain readable.
+    movl $0x23100, 0x23000
+    movl $0x23200, 0x23100
+    movl $0x23200, head+width
+    movl $0x60000, 0x23200+base_off
+    mov $0x31000, %eax
+    .macro visit
+    .ifdef LONG_MODE
+    call *%rax
+    .else
+    call *%eax
+    .endif
+    .endm
+    visit
+    movl $0x00650072, 0x24100       # remo.dll instead of demo.dll
+    visit
+    movl $0x00650064, 0x24100
+    movl $0x40000, 0x23100+base_off
+    mov $0x41000, %eax
+    visit
+    movl $0x23200, 0x23000          # unlink the middle node
+    visit
+    movl $0x23100, 0x23000
+    visit
+    movl $0x00140014, 0x23100+name_off  # embedded NUL, invalid base name
+    visit
+    movl $0, 0x21000+ldr_off        # ClientId still available before Ldr
+    movl $777, 0x20000+id_off+width
+    visit
+    jmp done
+    .endif
     .ifdef MANY_TIDS
     movl $1, 0x20000+id_off+width
     mov $4098, %ecx

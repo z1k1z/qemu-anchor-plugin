@@ -7,8 +7,10 @@ from collections import Counter
 import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import random
 import resource
 import select
 import shlex
@@ -237,6 +239,48 @@ def user_tests():
     print("OK  conditions, short-circuit evaluation, timing, masks, 32 anchors and -d plugin")
 
 
+def stride_tests():
+    pc = assemble("hot", 64)
+    for extra in ("", ",every_per_vcpu=1"):
+        rows, (stats,) = user(f"va={pc},regs=ecx,once=0,every=10000{extra}", "hot")
+        assert [int(r["regs"]["ecx"], 16) for r in rows] == list(range(1000003, 0, -10000))
+        assert stats["candidates"] == stats["eligible"] == 1000003
+        assert stats["sampled_out"] == 1000003 - len(rows)
+        rows, (stats,) = user(f"va={pc},regs=ecx,count=100,every=10000{extra}", "hot")
+        assert [int(r["regs"]["ecx"], 16) for r in rows] == [1000003 - 10000 * i for i in range(100)]
+        assert stats["candidates"] == stats["eligible"] == 990001
+        assert stats["sampled_out"] == 990001 - len(rows) and stats["reason"] == "count_exhausted"
+    # A two-byte pattern covers both complete matches and one-byte RETs
+    # at the end of a TB. Both must advance the same counter, in sequence.
+    assemble("flow", 64)
+    opts = "sig=????,once=0,regs=0"
+    full, (ref,) = user(opts, "flow")
+    assert 0 < ref["boundary_checks"] < len(full)
+    for n in (2, 3, 5, 0xffffffffffffffff):
+        sample, (row,) = user(f"{opts},every={n},every_per_vcpu=1", "flow")
+        assert [r["rip"] for r in sample] == [r["rip"] for r in full[::n]]
+        assert row["eligible"] == row["candidates"] == len(full)
+        assert row["boundary_checks"] == ref["boundary_checks"]
+        assert row["sampled_out"] == len(full) - len(sample)
+        sample, (row,) = user(f"{opts},count=3,every={n},every_per_vcpu=1", "flow")
+        assert [r["rip"] for r in sample] == [r["rip"] for r in full[::n][:3]]
+        assert row["eligible"] == min(len(full), 2 * n + 1)
+        assert row["sampled_out"] == row["eligible"] - len(sample)
+    # Several independent predicates and a live link at exactly one PC.
+    opts = (f"{MARK},once=0,save.n=ecx,enable=sink,onchange=ecx,anchor=new,"
+            f"name=sink,{MARK},once=0,enabled=0,cond=$n==ecx,value.n=$n,"
+            f"anchor=new,{MARK},once=0,every=3,every_per_vcpu=1,regs=ecx,"
+            f"anchor=new,{MARK},once=0,cond=al==1&&ah==2,regs=ah:ax")
+    rows, stats = user(opts)
+    assert [r["hits"] for r in stats] == [11, 11, 4, 11]
+    assert [r["values"]["n"] for r in rows[11:22]] == [hex(n) for n in range(11, 0, -1)]
+    assert [r["linked_hit"] for r in rows[11:22]] == list(range(1, 12))
+    assert [r["regs"]["ecx"] for r in rows[22:26]] == ["0xb", "0x8", "0x5", "0x2"]
+    assert all("saved" not in r and "linked_hit" not in r for r in rows[22:])
+    assert stats[2]["eligible"] == 11 and stats[2]["sampled_out"] == 7
+    print("OK  cached loop, final partial strides, mixed boundaries, shared PC and 64-bit stride")
+
+
 def expression_tests():
     expr = (f"{MARK},cond=al!=2&&ah>=2&&ecx<=11&&-1>0,regs=rax:ah,"
             "value.word=u16(rdi),value.qword=u64(rdi),value.xor=0x5^0x3,"
@@ -299,7 +343,38 @@ def boundary_tests(checker):
         run(checker, p, "out=dry.ini", expected=1)
         run(checker, "va=0x40", "cond=bad_reg", expected=1)
         run(checker, "sig=90", "cross_tb=2", expected=1)
+        p.write_text("[global]\ndedup_entries=32\n[anchor.checked]\nva=0x401000\nexpect=9066??db\n")
+        assert "anchors=1" in run(checker, p)
+        run(checker, "module=demo.dll", "rva=0x1000", "expect=4883ec??")
+        run(checker, "sig=90", "expect=90", expected=1)
     print("OK  TB boundaries, masks, unmapped suffix and optional offline checks")
+
+
+def guard_tests():
+    pc = assemble("guard", 64)
+    assert int(pc, 16) + 1 == int(symbol("guard", "suffix"), 16)
+    opts = (f"va={pc},expect=c3??7b,once=0,regs=ecx,every=2,every_per_vcpu=1,"
+            f"anchor=new,expect=9090,va={pc},anchor=new,va={pc},once=0,regs=0")
+    hits, stats = user(opts, "guard")
+    assert [s["hits"] for s in stats] == [2, 0, 6]
+    assert [h["regs"]["ecx"] for h in hits[:2]] == ["0x2", "0x5"]
+    a, b, _ = stats
+    assert a["expect_checks"] == a["candidates"] == 6 and a["eligible"] == 3
+    assert a["filtered"] == 3 and a["expect_mismatch"] == 2 and a["expect_unreadable"] == 1
+    assert a["sampled_out"] == 1 and b["reason"] == "expected_bytes_unreadable"
+    # The first visit must leave the saved value available for the second.
+    opts = (f"va={pc},enable=out,save.n=ecx,anchor=new,name=out,enabled=0,va={pc},"
+            f"expect=c3??7b,value.enter=$n,regs=ecx,anchor=new,va={pc},once=0,expect=c3??7b,"
+            "onchange=1,regs=ecx,cross_tb=0")
+    hits, stats = user(opts, "guard")
+    assert [s["hits"] for s in stats] == [1, 1, 1]
+    assert hits[1]["values"]["enter"] == "0x1" and hits[1]["linked_hit"] == 1
+    assert hits[1]["regs"]["ecx"] == hits[2]["regs"]["ecx"] == "0x2"
+    assert stats[1]["expect_mismatch"] == 1 and stats[2]["unchanged"] == 2
+    for opts in ["sig=90,expect=90", "expect=90,sig=90", "expect=90", "va=1,expect=00,expect=00",
+                 "va=1,expect=", "va=1,expect=?5", "va=1,expect=" + "44" * 129]:
+        rejected(opts)
+    print("OK  VA guard, mutable suffix, unreadable page, masked match and stride")
 
 
 def hole_tests():
@@ -358,6 +433,15 @@ def trace_tests():
             x["tb_vaddr"] for x in h[i + 1:i + 3]]
     assert len(tails[-1]["history_after"]) == 1
     assert tails[-1]["reason"] in ("plugin_exit", "vcpu_exit")
+    # Start and stop tail-only tracing repeatedly in the same cached TB.
+    # An exhausted history-before anchor must not prevent another tail.
+    for prefix in ("", f"{MARK},history=4,anchor=new,"):
+        opts = (f"./libanchor.so,out={LOG},{prefix}{MARK},once=0,history_after=2,"
+                "every=4,every_per_vcpu=1,regs=0")
+        run("qemu-x86_64", "-plugin", opts, "./loop")
+        tails = [e for e in read_log() if e["event"] == "history_after"]
+        assert [e["hit"] for e in tails] == [1, 2, 3]
+        assert all(t["complete"] and len(t["history_after"]) == 2 for t in tails)
     for bad in ["history=4097", "history_after=4097", "callstack=257", "history=-1"]:
         rejected(MARK + "," + bad)
     print("OK  per-vCPU TB history, overlapping and partial tails, 32/64-bit frames and corrupt chains")
@@ -387,7 +471,30 @@ def watch_tests():
         hit, first, second = read_log()[1:-1]
         assert first["rip"] == hit["rip"] and first["previous_hex"] == second["value_hex"] == "03"
         assert first["value_hex"] == second["previous_hex"] == "42"
+    rows, _ = execute("i386", f"{MARK},watch=0xfffffffe,watchlen=3,"
+                      "dumpva=0xfffffffe,dumplen=3", "loop32")
+    assert rows[0]["watch_error"] == "invalid_range" and rows[0]["dump_error"] == "read_memory_failed"
     assemble("observe", 64)
+    # A store starting 15 bytes before the watch must pass the bounds filter.
+    run("qemu-x86_64", "-plugin", f"./libanchor.so,out={LOG},{MARK},watch=rdi+15,"
+        "watchlen=1,watch_count=1,peb_walk=0", "./observe")
+    access, = [e for e in read_log() if e["event"] == "memory_access"]
+    assert (access["access_size"], access["size"], access["value_hex"]) == (16, 1, "66")
+    assert access["previous_hex"] == "41"
+    assemble("watch", 64, define="CROSS_PAGE")
+    edge = int(symbol("watch", "edge"), 16)
+    assert edge % 0x40000 == 0
+
+    def watch_events(options):
+        run("qemu-x86_64", "-plugin", f"./libanchor.so,out={LOG},{MARK},{options}", "./watch")
+        return [r for r in read_log() if r["event"] == "memory_access"]
+
+    events = watch_events(f"watch={edge},watchlen=1")
+    assert [(r["value_hex"], r["previous_hex"]) for r in events] == [("0f", "00"), ("03", "0f")]
+    events = watch_events(f"watch={edge - 3},watchlen=4100,watch_shadow=0")
+    assert [r["value_hex"] for r in events] == ["0c0d0e0f", bytes(range(16)).hex(), "88"]
+    events = watch_events(f"watch={edge - 0x40000},watchlen=0x42000,watch_shadow=0")
+    assert [r["value_hex"] for r in events] == [bytes(range(16)).hex()] * 2 + ["77", "88"]
     for shadow in ("", ",watch_shadow=0", ",watch_shadow=128KiB"):
         opts = f"./libanchor.so,out={LOG},{MARK},watch=rdi,watchlen=rcx,once=0{shadow}"
         run("qemu-x86_64", "-plugin", opts, "./observe")
@@ -415,6 +522,101 @@ def watch_tests():
     print("OK  read/write filters, clipped ranges, reverted bytes, origins and watch limits")
 
 
+def pattern_tests():
+    run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-no-pie",
+        FIXTURES / "patterns.c", "-o", "patterns")
+    n = 12305
+    images = [bytes(n), bytes([1]) * n, bytes(n)]
+    # The 64th run crosses many vector and page boundaries. Its length
+    # must stay exact even at the end of the preview.
+    edge = bytearray(n)
+    edge[:126:2] = bytes([1]) * 63
+    edge[127:8193] = bytes([1]) * (8193 - 127)
+    images += [bytes(edge), bytes(n), bytes(i & 1 for i in range(n))]
+    rng = random.Random(731)
+    for density in (0.001, 0.02, 0.1, 0.5, 0.99, 1.0, 0.0):
+        before = images[-1]
+        images.append(bytes(b ^ (rng.random() < density) for b in before))
+    opts = (f"./libanchor.so,out={LOG},dumpdir=dumps,va={symbol('patterns', 'test_marker')},"
+            f"dumpva=rdi,dumplen={n},diff=pages,regs=0,once=0,sha256=1")
+    sp.run(["qemu-x86_64", "-plugin", opts, "./patterns"], input=b"".join(images),
+           check=True, timeout=10)
+    rows = read_log()[1:-1]
+    assert reconstruct(rows) == images
+    for a, b, row in zip(images, images[1:], rows[1:]):
+        runs = []
+        changed = [i for i in range(n) if a[i] != b[i]]
+        for i in changed:
+            if runs and i == runs[-1]["off"] + runs[-1]["len"]:
+                runs[-1]["len"] += 1
+            else:
+                runs.append({"off": i, "len": 1})
+        assert row["modified_bytes"] == len(changed)
+        assert row["modified_ranges_count"] == len(runs)
+        assert row["modified_ranges"] == runs[:64]
+        assert row.get("modified_ranges_truncated", False) == (len(runs) > 64)
+        assert row["changed_pages"] == len({i // 4096 for i in changed})
+    print("OK  byte-exact delta counts, coalescing and preview across vector and page boundaries")
+
+
+def patch_tests():
+    # The same immutable base can be used by several outstanding jobs.
+    # Compare every result to the original input, including a change across
+    # two chunks and a return to a previously stored snapshot.
+    n = (3 << 20) + 8193
+    run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-no-pie", f"-DIMAGE_SIZE={n}",
+        FIXTURES / "patterns.c", "-o", "patches")
+    image = bytearray(n)
+    images = [bytes(image)]
+    for pos, length, value in [(n - 8192, 8192, 1), (n - 2048, 1024, 2), (n - 8192, 8192, 0),
+                               (0, 16384, 3), (0, 4096, 1), ((1 << 20) - 17, 100000, 2),
+                               (2 << 20, 68823, 3), (n - 1, 1, 1), (0, n, 0)]:
+        image[pos:pos + length] = bytes([value]) * length
+        images.append(bytes(image))
+    opts = (f"./libanchor.so,out={LOG},dumpdir=patches-out,va={symbol('patches', 'test_marker')},"
+            f"dumpva=rdi,dumplen={n},diff=pages,regs=0,once=0,sha256=1,entropy=1")
+    sp.run(["qemu-x86_64", "-plugin", opts, "./patches"], input=b"".join(images),
+           check=True, timeout=20)
+    events = read_log()
+    rows = events[1:-1]
+    assert events[-1]["anchors"][0]["compact_captures"] >= 1
+    assert reconstruct(rows) == images
+    for row, data in zip(rows, images):
+        counts = [data.count(i) for i in range(4)]
+        entropy = -sum((k / n) * math.log2(k / n) for k in counts if k)
+        assert abs(row["entropy"] - entropy) <= 0.0000501
+    print("OK  queued patch, changing prefix and suffix, full reconstruction, SHA-256 and entropy")
+
+
+def repeat_tests():
+    assemble("repeat", 64)
+    length = 0x300011
+    tail = 0x300000 - 37
+    for policy, mode in [("zero", ""), ("trim", ",async_write=0"), ("zero", ",dedup=0")]:
+        opts = (f"{MARK},once=0,regs=0,dumpva=rbx,dumplen={length},diff=pages,sha256=1,"
+                f"holes={policy},page_map=1{mode}")
+        rows, (stats,) = user(opts, "repeat")
+        assert len(rows) == 8 and rows[-1]["dump_error"] == "read_memory_failed"
+        assert stats["read_errors"] == 1 and stats["partial_reads"] == 4
+        assert stats["bytes_reused"] >= length
+        assert bool(stats["compact_captures"]) == ("async_write=0" not in mode)
+        assert rows[2]["modified_ranges"] == [{"off": length - 1, "len": 1}]
+        assert [missing_pages(r) for r in rows[:7]] == [
+            [], [], [], [768], [768], [512, 768], [512, 768]]
+        a = b"1" + bytes(length - 1)
+        b = a[:-1] + b"Z"
+        c = a[:tail] if policy == "trim" else a
+        d = c[:0x280000] + b"C" + c[0x280001:]
+        assert reconstruct(rows[:-1]) == [a, a, b, c, c, d, b"D" + d[1:]]
+    rows, (stats,) = user(f"{MARK},once=0,regs=0,dump.a=rbx:{length},dump.b=rbx:{length},"
+                          "diff=pages,sha256=1,history_bytes=7MiB", "repeat")
+    left, right = ([e["dumps"][k] for e in rows[:-1]] for k in ("a", "b"))
+    assert reconstruct(left) == reconstruct(right)
+    assert stats["bytes_reused"] >= 7 * length
+    assert [r.get("page_map") for r in left] == [r.get("page_map") for r in right]
+    print("OK  shared captures, changed last byte, missing tail, sparse data and read failure")
+
+
 def multiple_dumps():
     assemble("validity", 64)
     h, _ = user(f"{MARK},once=0,dumpva=rdi,dumplen=8192,diff=pages,page_map=1", "validity")
@@ -429,7 +631,7 @@ def multiple_dumps():
         h, stats = user(args + mode, "changes")
         assert len(h) == 6 and all(set(e["dumps"]) == {"all", "tail", "bad"} for e in h)
         assert all(e["dumps"]["bad"]["dump_error"] == "failed_eval_dumpva" for e in h)
-        assert stats[0]["read_errors"] == 6
+        assert stats[0]["read_errors"] == 6 and stats[0]["bytes_reused"] == 6 * 12305
         primary = reconstruct(h)
         for name in ("all", "tail"):
             rows = [e["dumps"][name] for e in h]
@@ -501,7 +703,8 @@ count=3
                 "[anchor.a]\nconfig=x\nva=1", "[global]\nsig=90", "[anchor.bad]\nva=1\nout=x"]:
         ini.write_text(bad)
         rejected(f"config={ini}")
-    for opts in ["va=1,every=0", "sig=9?", "sig=" + "01" * 129, "guest_bits=48,va=1",
+    for opts in ["va=1,dedup_entries=-1", "va=1,teb_peb_off=0xffffffffffffffff",
+                 "va=1,every=0", "sig=9?", "sig=" + "01" * 129, "guest_bits=48,va=1",
                  "va=0,dumpva=rdi", "va=1,cond=bad_reg", "va=1,mode=pe", "va=1,cond=(1",
                  "rva=1", "module=test.dll,rva=0,peb_walk=0", "va=1,regs=foo:rax",
                  "va=1,stack=4097", "va=1,value.x=rax,value.x=eax", "va=1,name=all",
@@ -529,6 +732,16 @@ def snapshot_tests(zstd):
     d[:140:2] = b"F" * 70
     expected = [a, bytes(b), bytes(b), a, bytes(c), bytes(d)]
     common = f"{MARK},once=0,regs=0,dumpva=rdi,dumplen=12305,entropy=1,sha256=1"
+    for limit, duplicates, evictions in ((0, 2, 0), (1, 1, 4), (2, 2, 2)):
+        rows, (stats,) = user(f"{common},diff=pages,dedup_entries={limit}", "changes")
+        summary = read_log()[-1]
+        assert reconstruct(rows) == expected
+        assert stats["duplicates"] == duplicates
+        assert summary["dedup_entries"] == (limit or 4) and summary["dedup_evictions"] == evictions
+    # The limit is shared across streams, but matches must never cross names.
+    rows, (stats,) = user(f"{common},dump.copy=rdi:12305,dedup_entries=1,diff=pages", "changes")
+    assert stats["stored"] == 12 and read_log()[-1]["dedup_evictions"] == 11
+    assert reconstruct(rows) == reconstruct([r["dumps"]["copy"] for r in rows]) == expected
     if zstd is None:
         probe = sp.run(["qemu-x86_64", "-plugin", f"./libanchor.so,{MARK},dumpva=rdi,"
                         "dumplen=16,compress=zstd,dumpdir=dumps", "./loop"],
@@ -673,6 +886,14 @@ def write_failure_tests():
 
 
 def report_tests(zstd, checker, browser):
+    # Multiple complete Base64 chunks followed by a padded fragment. The
+    # payload must occupy exactly the configured budget in the HTML.
+    limit = 2 * (192 << 10) + 1
+    rows, _ = user(f"{MARK},report=chunks.html,report_bytes={limit},"
+                   f"dumpva=rbx,dumplen={limit},regs=0", "repeat")
+    parts = [x for x in report_records("chunks.html") if x["event"] == "snapshot_data"]
+    assert rows[0]["report_embedded"] and [x["offset"] for x in parts] == [0, 192 << 10, 384 << 10]
+    assert b"".join(base64.b64decode(x["data"], validate=True) for x in parts) == payload(rows[0])
     dst = "dir</script><script>unexpected()"
     args = (f"./libanchor.so,{MARK},name=buffer,once=0,report=run.html,out=run.jsonl,"
             f"dumpdir={dst},dumpva=rdi,dumplen=12305,dump.tail=rdi+12288:17,dump.bad=u8(0):4,"
@@ -827,8 +1048,11 @@ def thread_tests():
     base = f"va={addr},peb_walk=0,regs=0"
     for extra, expected in [(",once=0,every=10,every_per_vcpu=1", 44),
                             (",once=0,every=10", 41), (",count=17,every=2,every_per_vcpu=1", 17)]:
-        hits, _ = user(base + extra, "threads")
+        hits, (counts,) = user(base + extra, "threads")
         assert len(hits) == expected
+        if expected != 17:
+            assert counts["eligible"] == counts["candidates"] == 404
+            assert counts["sampled_out"] == 404 - expected
         if expected == 44:
             assert sorted(Counter(h["vcpu"] for h in hits).values()) == [11] * 4
     for extra in ["", ",diff=pages", ",async_write=0", ",queue_bytes=1"]:
@@ -843,6 +1067,21 @@ def thread_tests():
     tails = [r for r in events if r["event"] == "history_after"]
     assert len(tails) == len(hits) == 44
     assert all(t["vcpu"] == hits[t["hit"]]["vcpu"] and len(t["history_after"]) <= 3 for t in tails)
+    run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-pthread", "-no-pie",
+        FIXTURES / "buffers.c", "-o", "buffers")
+    n = (3 << 20) + 17
+    expected = {i: hashlib.sha256(bytes(n - 1) + bytes([i])).hexdigest() for i in range(1, 5)}
+    for extra in ("", ",history_bytes=0,queue_bytes=4MiB", ",async_write=0"):
+        opts = (f"va={symbol('buffers', 'marker')},once=0,regs=0,peb_walk=0,dumpva=rdi,"
+                f"dumplen={n},value.last=u8(rdi+{n - 1}),sha256=1,entropy=1{extra}")
+        rows, (stats,) = user(opts, "buffers")
+        assert len(rows) == 16 and (stats["stored"], stats["duplicates"]) == (4, 12)
+        paths = {Path(r["dump_path"]).name: r["sha256"] for r in rows if r["stored"]}
+        assert Counter(r["sha256"] for r in rows) == {sha: 4 for sha in expected.values()}
+        for r in rows:
+            assert r["sha256"] == expected[int(r["values"]["last"], 16)]
+            if not r["stored"]:
+                assert paths[r["dedup_of"]] == r["sha256"]
     print("OK  four threads, shared and per-vCPU sampling, atomic count, concurrent dedup")
 
 
@@ -912,6 +1151,48 @@ def fork_tests():
         assert sum(h["report_embedded"] for h in hits) == 1
         assert sum(x["event"] == "snapshot_data" for x in report_records("fork.html")) == 1
     print("OK  fork, independent child writes, JSONL integrity, parent socket lifetime")
+
+
+def loader_change_tests():
+    for bits, target in [(32, "system-i386"), (64, "system-x86_64")]:
+        assemble("context", bits, rom=True, define="MUTATE_LIST")
+        arg = f"./libanchor.so,out={LOG},guest_bits={bits},{MARK},history_after=1,once=0"
+        run(*system_command(target, arg), expected=1)
+        tails = [r for r in read_log() if r["event"] == "history_after"]
+        assert len(tails) == 7 and all(t["complete"] for t in tails)
+        hits, stats = execute(target, f"guest_bits={bits},module=demo.dll,rva=0x1000,"
+                              "expect=90??87db,once=0,anchor=new,module=demo.dll,rva=0x1000,"
+                              "expect=90ff,once=0")
+        assert len(hits) == 3 and stats[1]["expect_mismatch"] == 3
+        assert stats[1]["reason"] == "expected_bytes_mismatch"
+        for ttl in ("1h", "0"):
+            opts = (f"guest_bits={bits},peb_ttl={ttl},{MARK},once=0,regs=0,"
+                    "anchor=new,module=demo.dll,rva=0x1000,once=0,regs=0,"
+                    f"anchor=new,{MARK},pid=1234,tid=777,regs=0,value.base=process_base")
+            hits, stats = execute(target, opts)
+            assert [a["hits"] for a in stats] == [7, 3, 1]
+            assert [r.get("module") for r in hits[:7]] == [
+                "demo.dll", "remo.dll", "demo.dll", None, "demo.dll", None, None]
+            assert [r["rip"] for r in hits[7:10]] == ["0x31000", "0x41000", "0x41000"]
+            assert hits[-1]["values"]["base"] == "0x50000"
+            assert hits[-1]["tid"] == 777 and hits[-1]["pid"] == 1234
+        assemble("context", bits, rom=True, define="MANY_MODULES")
+        # Rejected thread filters and unchanged values need only the TEB.
+        # The one accepted event must still have full module annotations.
+        opts = (f"guest_bits={bits},peb_ttl=0,va=0x31000,pid=4321,once=0,"
+                "anchor=new,va=0x31000,tid=501,once=0,"
+                "anchor=new,va=0x31000,onchange=1,once=0,value.size=module_size")
+        hits, stats = execute(target, opts)
+        assert [a["hits"] for a in stats] == [0, 0, 1] and stats[2]["unchanged"] == 5
+        assert hits[0]["module"] == "demo.dll" and hits[0]["values"]["size"] == "0x2000"
+        assert read_log()[-1]["peb_walks"] == 1
+        for ttl in ("1h", "0"):
+            hits, stats = execute(target, f"guest_bits={bits},peb_ttl={ttl},va=0x31000,"
+                                  "once=0,regs=0,anchor=new,module=demo.dll,rva=0x1000,once=0")
+            assert [a["hits"] for a in stats] == [6, 4], stats
+            assert [h.get("module") for h in hits[:6]] == ["demo.dll"] * 2 + [None] * 2 + ["demo.dll"] * 2
+            assert all(h["process"] == "host.exe" for h in hits)
+    print("OK  loader rename, relocation, unlink/relink, 387 images, invalid name and IDs without Ldr")
 
 
 def system_tests():
@@ -1362,14 +1643,19 @@ def main():
                 run(checker, "--help")
             if not (args.system_only or args.bench_only):
                 user_tests()
+                stride_tests()
                 expression_tests()
                 boundary_tests(checker)
+                guard_tests()
                 hole_tests()
                 config_tests()
                 zstd = snapshot_tests(args.zstd)
                 trace_tests()
                 watch_tests()
                 multiple_dumps()
+                repeat_tests()
+                pattern_tests()
+                patch_tests()
                 link_tests()
                 report_tests(zstd, checker, args.browser)
                 write_failure_tests()
@@ -1380,6 +1666,7 @@ def main():
                 control_tests()
             if not (args.user_only or args.bench_only):
                 system_tests()
+                loader_change_tests()
             if args.large:
                 large_test()
             if args.bench or args.bench_only:
