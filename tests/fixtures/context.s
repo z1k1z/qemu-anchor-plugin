@@ -2,6 +2,19 @@
 # the same four-byte marker at RVA 0x1000. The first is host.exe. The others
 # are demo.dll at two bases on two different threads in the same process.
 .section .text
+.set crypto_copies,1
+.ifdef CRYPTO_SPACES
+    .set CRYPTO_ROUND,1
+    .set crypto_copies,4
+.endif
+.ifdef CRYPTO_RENAME
+    .set CRYPTO_ROUND,1
+    .set crypto_copies,4
+.endif
+.ifdef CRYPTO_HOT
+    .set CRYPTO_ROUND,1
+    .set crypto_copies,8
+.endif
 .code16
 .global _start
 _start:
@@ -131,8 +144,16 @@ long_mode:
     movw $magic, \base+0x98
     movl $0x2000, \base+0xd0
     movw $3, \base+0xdc
+    .ifdef CRYPTO_ROUND
+    # A short register-only fragment, copied into all three synthetic images.
+    mov $round_start,%esi
+    mov $\base+0x1000,%edi
+    mov $(round_end-round_start),%ecx
+    rep movsb
+    .else
     movl $0xdb876690, \base+0x1000
     movl $0xc34202c6, \base+0x1004 # movb $0x42,(edx/rdx) then ret
+    .endif
     .ifdef LONG_MODE
     # A short loop at RVA 0x1100 fills the history ring in the last DLL.
     movl $0xfc75c9ff, \base+0x1100 # dec ecx / jnz back
@@ -142,6 +163,37 @@ long_mode:
     image 0x23000,0x50000,0x24000
     image 0x23100,0x30000,0x24100
     image 0x23200,0x40000,0x24100
+.ifdef CRYPTO_SPACES
+    # Same instruction addresses, two page-table roots. Returning to the
+    # first root must not create another finding for the same code.
+    mov $0x1000,%esi
+    mov $0x4000,%edi
+    mov $1024,%ecx
+    rep movsl
+    .macro round_at root
+    mov $\root,%eax
+    .ifdef LONG_MODE
+    mov %rax,%cr3
+    mov $0x51000,%eax
+    call *%rax
+    .else
+    mov %eax,%cr3
+    mov $0x51000,%eax
+    call *%eax
+    .endif
+    .endm
+    round_at 0x1000
+    round_at 0x4000
+    round_at 0x1000
+    # Equivalent rotation, different bytes. QEMU must retranslate the TB.
+    mov $other_rotation,%esi
+    mov $(0x51000+last_rotation-round_start),%edi
+    mov $(round_end-last_rotation),%ecx
+    rep movsb
+    round_at 0x1000
+    round_at 0x1000
+    jmp done
+.endif
 .ifdef LONG_MODE
     movl $0x7f80, 0x23200+base_off+4
 .endif
@@ -170,6 +222,45 @@ long_mode:
 user:
     mov $0x29000, %edx
     mov $0x51000, %eax
+    .ifdef CRYPTO_RENAME
+    movl $0x23100, 0x23000
+    movl $0x23100, head+width
+    .macro round_visit
+    mov $0x31000,%eax
+    .ifdef LONG_MODE
+    call *%rax
+    .else
+    call *%eax
+    .endif
+    .endm
+    # First the process name, then the module name fails the filter.
+    # The third visit must become visible in the very same CR3 and TB.
+    movw $0x0070, 0x24000
+    round_visit
+    movw $0x0068, 0x24000
+    movw $0x0072, 0x24100
+    movl $501, 0x20000+id_off+width
+    round_visit
+    movw $0x0064, 0x24100
+    movl $502, 0x20000+id_off+width
+    round_visit
+    jmp done
+    .endif
+    .ifdef CRYPTO_HOT
+    movl $0x23100, 0x23000
+    movl $0x23100, head+width
+    mov $125000,%ebp
+hot_block:
+    mov $0x31000,%eax
+    .ifdef LONG_MODE
+    call *%rax
+    .else
+    call *%eax
+    .endif
+    dec %ebp
+    jnz hot_block
+    jmp done
+    .endif
     .ifdef MANY_MODULES
     # Put 384 entries in *descending* address order between host and demo.
     # The last entry remains linked when the entire middle segment goes away.
@@ -287,6 +378,29 @@ done:
     xor %eax,%eax
     out %al, $0xf4
     hlt
+.ifdef CRYPTO_ROUND
+round_start:
+    .rept crypto_copies
+    add %ebx,%eax
+    xor %eax,%edx
+    rol $16,%edx
+    add %edx,%ecx
+    xor %ecx,%ebx
+    rol $12,%ebx
+    add %ebx,%eax
+    xor %eax,%edx
+    rol $8,%edx
+    add %edx,%ecx
+    xor %ecx,%ebx
+    rol $7,%ebx
+    .endr
+    .set last_rotation, .-3
+    ret
+round_end:
+other_rotation:
+    ror $25,%ebx
+    ret
+.endif
 .code16
 .org 0xfff0
     ljmp $0xf000,$0

@@ -20,19 +20,21 @@ jobs:
           - compiler: gcc
             zstd: 'ON'
             openssl: 'ON'
+            capstone: 'ON'
             browser: 'ON'
           - compiler: clang
             zstd: 'OFF'
             openssl: 'OFF'
+            capstone: 'OFF'
             browser: 'OFF'
     steps:
       - name: Install build tools and QEMU
         run: |
           pacman -Syu --noconfirm --needed git gcc clang binutils cmake ninja pkgconf \
-            glib2 python nodejs zstd openssl qemu-common qemu-system-x86 qemu-system-x86-firmware qemu-user
-      - name: Install Firefox for the offline viewer test
+            glib2 python nodejs zstd openssl capstone qemu-common qemu-system-x86 qemu-system-x86-firmware qemu-user
+      - name: Install Firefox and guest libraries for the integration tests
         if: matrix.browser == 'ON'
-        run: pacman -S --noconfirm --needed firefox
+        run: pacman -S --noconfirm --needed firefox libsodium nettle libgcrypt libb2 libblake3 xxhash
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -42,6 +44,7 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DANCHOR_WITH_ZSTD=${{ matrix.zstd }} -DANCHOR_WITH_OPENSSL=${{ matrix.openssl }} \
+            -DANCHOR_WITH_CAPSTONE=${{ matrix.capstone }} \
             -DANCHOR_TEST_BROWSER=${{ matrix.browser }}
           cmake --build build
       - name: Check examples and run both QEMU test suites
@@ -52,3 +55,6 @@ jobs:
       - name: Measure coverage and check a 512 MiB snapshot
         if: matrix.compiler == 'gcc'
         run: python3 tests/check.py --coverage --with-zstd --large
+      - name: Check labelled library calls and negative controls
+        if: matrix.compiler == 'gcc'
+        run: python3 tests/crypto_bench.py build/libanchor.so --sizes 64 4096 --min-f1 0.90

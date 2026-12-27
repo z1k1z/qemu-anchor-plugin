@@ -83,3 +83,27 @@ assert.equal((await restore(interrupted, hits(interrupted)[0])).bytes.length, 16
 const first = load('links.html');
 assert.equal(first.source(hits(first)[2]), hits(first)[1]);
 assert.equal(first.next.get(hits(first)[1]), hits(first)[2]);
+
+const signals = load('signals.html'), parsed = load('signals.jsonl');
+assert.equal(signals.bad, 0);
+assert.deepEqual(signals.rows, parsed.rows);
+assert.equal(signals.findings.length, 11);
+assert.equal(signals.byHit.size, 0);
+assert.equal(signals.prev.size, 0);
+assert.equal(pairRuns(signals, parsed).extra.length, 0);
+for (const [h, pair] of pairRuns(signals, parsed).pairs) {
+  assert.deepEqual(pair.changes, []);
+  assert.equal(pair.other.crypto.rule_id, h.crypto.rule_id);
+}
+const mixed = load('mixed.html');
+assert.equal(mixed.byHit.size, 7);
+assert.equal(mixed.findings.length, 11);
+for (const h of mixed.byHit.values()) assert.equal(mixed.related.get(h)[0].crypto.rule_id, 'CHACHA.QR32');
+const c = structuredClone(signals.rows[0]);
+c.crypto.confidence = 'partial';
+assert.deepEqual(differences(signals.rows[0], c), ['уверенность']);
+for (const patch of [{confidence:'constructor'}, {rule_id:23}, {evidence:[{}]}, {evidence:[]},
+                     {evidence:[{rip:c.rip, disas:'test', bytes:'not-hex'}]}]) {
+  const x = {...c, crypto:{...c.crypto,...patch}};
+  assert.throws(() => new Run().add(x), /событие/);
+}

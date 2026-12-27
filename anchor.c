@@ -19,8 +19,13 @@
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
-#ifdef ANCHOR_WITH_OPENSSL
+#if defined(ANCHOR_WITH_OPENSSL) || defined(ANCHOR_WITH_CAPSTONE)
 #include <dlfcn.h>
+#endif
+#ifdef ANCHOR_WITH_CAPSTONE
+#include <capstone.h>
+#endif
+#ifdef ANCHOR_WITH_OPENSSL
 #include <openssl/evp.h>
 #endif
 #ifdef ANCHOR_WITH_ZSTD
@@ -30,6 +35,8 @@
 #include <sys/un.h>
 #include <glib.h>
 #include <qemu-plugin.h>
+
+#include "crypto_match.h"
 
 enum {
     MAX_ANCHORS         = 32,
@@ -366,6 +373,29 @@ static GMutex flow_mutex;
 static uint32_t by_first_byte[256], by_second_byte[256];
 static uint32_t by_address[256];
 static bool system_emulation;
+static bool crypto_enabled, crypto_compact;
+static CryptoLevel crypto_minimum = CRYPTO_PARTIAL;
+static char *crypto_module, *crypto_process;
+static uint64_t crypto_limit = 4096, crypto_matches, crypto_site_overflow;
+static GHashTable *crypto_sites, *crypto_seen;
+static GMutex crypto_mutex;
+/* A direct-mapped cache of already reported linux-user sites. A collision
+ * only causes another exact lookup. No plugin callback on a hot cache hit. */
+enum { CRYPTO_SLOTS = 1024, CRYPTO_RECEIPTS = 4096 };
+static struct qemu_plugin_scoreboard *crypto_slots, *crypto_gate;
+static uint64_t crypto_serial;
+typedef struct {
+    uint64_t serial;
+    struct CryptoSite *site;
+    unsigned index;
+} CryptoReceipt;
+
+/* A vCPU stores a one-based index in the last scoreboard word. Never
+ * expose host pointers to generated code. Entries stay put until a flush. */
+static CryptoReceipt *crypto_batches;
+static unsigned crypto_refs;
+static void crypto_drain(unsigned vcpu, void *unused);
+static void crypto_drain_all(void);
 static uint64_t guest_max_addr = UINT64_MAX;
 
 _Static_assert(MAX_ANCHORS <= 32, "anchor masks require at most 32 entries");
@@ -1104,8 +1134,9 @@ static void check_anchor_registers(void);
 
 static void vcpu_init_cb(unsigned int vcpu_index, void *userdata)
 {
-    (void)vcpu_index;
     (void)userdata;
+    if (crypto_slots)
+        memset(qemu_plugin_scoreboard_find(crypto_slots, vcpu_index), 0, sizeof(uint64_t) * (CRYPTO_SLOTS + 1));
 
     if (g_atomic_int_get(&regs_initialized)) {
         return;
@@ -3518,6 +3549,10 @@ static void reset_child_state(void)
 {
     g_mutex_lock(&flow_mutex);
     if (g_atomic_int_get(&child_needs_reset)) {
+        if (crypto_seen) {
+            g_hash_table_remove_all(crypto_seen);
+            crypto_matches = crypto_site_overflow = 0;
+        }
         for (int i = 0; i < num_anchors; i++) {
             AnchorConfig *ac = &anchors[i];
             discard_frames(ac);
@@ -3539,6 +3574,7 @@ static void reset_child_state(void)
 static void vcpu_exit_cb(unsigned vcpu, void *unused)
 {
     (void)unused;
+    if (crypto_slots && crypto_batches) crypto_drain(vcpu, NULL);
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
     if (trace_slots) {
@@ -3898,6 +3934,7 @@ static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned vc
     if (control_path) g_string_append_printf(json, ",\"generation\":%llu",
                                              (unsigned long long)ac->generation);
     if (cs->disas) json_string(json, "disas", cs->disas);
+    if (crypto_enabled && cs->size) append_hex(json, "insn_hex", cs->bytes, cs->size);
     if (cs->symbol) json_string(json, "symbol", cs->symbol);
     if (ctx->link_json) g_string_append(json, ctx->link_json->str);
     if (ctx->input) {
@@ -4073,10 +4110,493 @@ static gboolean same_callsite(gconstpointer first, gconstpointer second)
            memcmp(left->bytes, right->bytes, left->size) == 0;
 }
 
+/* Each distinct, executed fragment gets a single event per address space.
+ * Keep translated sites separate from the bounded run-wide set so a TB
+ * flush cannot erase a finding or leave an execution callback dangling. */
+typedef struct {
+    uint64_t space;
+    char *description;
+} CryptoKey;
+
+typedef struct CryptoSite {
+    uint64_t pc, last_space, serial;
+    char *description;
+} CryptoSite;
+
+static inline qemu_plugin_u64 crypto_slot(const CryptoSite *site)
+{
+    return (qemu_plugin_u64){ crypto_slots, (site->serial % CRYPTO_SLOTS) * sizeof(uint64_t) };
+}
+
+/* A fork can resume in a TB inherited from the parent, including its
+ * conditional instrumentation. Clear that vCPU's cache before guest code. */
+static void crypto_syscall_return(unsigned vcpu, int64_t nr, int64_t ret, void *unused)
+{
+    (void)nr;
+    (void)ret;
+    (void)unused;
+    if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) {
+        memset(qemu_plugin_scoreboard_find(crypto_slots, vcpu), 0, sizeof(uint64_t) * (CRYPTO_SLOTS + 1));
+        reset_child_state();
+    }
+}
+
+static guint crypto_key_hash(gconstpointer ptr)
+{
+    const CryptoKey *key = ptr;
+    return g_str_hash(key->description) ^ (guint)key->space ^ (guint)(key->space >> 32);
+}
+
+static gboolean crypto_key_equal(gconstpointer a, gconstpointer b)
+{
+    const CryptoKey *x = a, *y = b;
+    return x->space == y->space && !strcmp(x->description, y->description);
+}
+
+static void crypto_key_free(gpointer ptr)
+{
+    CryptoKey *key = ptr;
+    g_ref_string_release(key->description);
+    g_free(key);
+}
+
+static void crypto_site_free(gpointer ptr)
+{
+    CryptoSite *site = ptr;
+    g_ref_string_release(site->description);
+    g_free(site);
+}
+
+static inline uint64_t crypto_space(uint64_t cr3)
+{
+    /* Zero denotes a fresh site. PCID and the no-flush bit are not part
+     * of the page-table root. */
+    return (cr3 & UINT64_C(0x7ffffffffffff000)) | 1;
+}
+
+/* Return whether later sites in this traversal still need their own checks.
+ * Only a definite exclusion can suppress a whole group. Do not retain a
+ * negative decision across TB visits, module loads or context changes. */
+static bool crypto_visit(unsigned vcpu, CryptoSite *site, const CryptoSite *last)
+{
+    if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
+    if (STAT_LOAD(crypto_matches) >= crypto_limit ||
+        (!system_emulation && STAT_LOAD(site->last_space) == (uint64_t)host_pid)) {
+        if (crypto_slots) qemu_plugin_u64_set(crypto_slot(site), vcpu, site->serial);
+        return true;
+    }
+    RegisterCache regs;
+    regs.valid = 0;
+    g_auto(GuestContext) ctx = { .rip = site->pc, .regs = &regs };
+    uint64_t space = (uint64_t)host_pid;
+    if (system_emulation) {
+        uint64_t cr3 = 0;
+        read_reg(reg_cr3, &regs, &cr3);
+        space = crypto_space(cr3);
+        if (STAT_LOAD(site->last_space) == space) return true;
+    }
+    resolve_guest_context(&ctx);
+    if (crypto_process && g_strcmp0(crypto_process, ctx.process_folded))
+        return !last || !ctx.process_folded || !peb_cfg.ttl_us;
+    if (crypto_module && g_strcmp0(crypto_module, ctx.module_folded))
+        return !last || !ctx.module_folded || !peb_cfg.ttl_us ||
+               last->pc < ctx.base || last->pc - ctx.base >= ctx.module_size;
+    CryptoKey lookup = {space, site->description};
+    g_mutex_lock(&crypto_mutex);
+    uint64_t number = 0;
+    if (STAT_LOAD(crypto_matches) < crypto_limit && !g_hash_table_contains(crypto_seen, &lookup)) {
+        CryptoKey *stored = g_new(CryptoKey, 1);
+        *stored = (CryptoKey){space, g_ref_string_acquire(site->description)};
+        g_hash_table_add(crypto_seen, stored);
+        number = __atomic_add_fetch(&crypto_matches, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&site->last_space, space, __ATOMIC_RELAXED);
+    g_mutex_unlock(&crypto_mutex);
+    if (crypto_slots) qemu_plugin_u64_set(crypto_slot(site), vcpu, site->serial);
+    if (!number) return true;
+
+    g_autoptr(GString) json = g_string_sized_new(256 + strlen(site->description));
+    g_string_append_printf(json, "{\"event\":\"crypto_match\",\"schema_version\":2,\"ts\":%lld,"
+                           "\"match\":%llu,\"vcpu\":%u,\"rip\":\"0x%llx\",\"cr3\":\"0x%llx\"",
+                           (long long)g_get_real_time(), (unsigned long long)number, vcpu,
+                           (unsigned long long)ctx.rip, (unsigned long long)ctx.cr3);
+    if (!system_emulation) g_string_append_printf(json, ",\"host_pid\":%d", (int)host_pid);
+    append_context(json, NULL, &ctx);
+    g_string_append(json, site->description);
+    g_string_append_c(json, '}');
+    log_json_line(json->str);
+    return true;
+}
+
+typedef struct {
+    struct qemu_plugin_insn *insn;
+    CryptoSite *site;
+    unsigned order;
+} CryptoRef;
+
+typedef struct {
+    unsigned used;
+    char ids[64][32];
+    GArray *refs;
+} CryptoBlock;
+
+static inline qemu_plugin_u64 crypto_progress(void)
+{
+    return (qemu_plugin_u64){ crypto_slots, sizeof(uint64_t) * CRYPTO_SLOTS };
+}
+
+/* Only linux-user without PEB inspection can take this path. No register
+ * reads are needed, including on an exception, vCPU exit or code flush. */
+static void crypto_drain(unsigned vcpu, void *unused)
+{
+    (void)unused;
+    uint64_t progress = qemu_plugin_u64_get(crypto_progress(), vcpu);
+    if (!progress || progress > CRYPTO_RECEIPTS) return;
+    qemu_plugin_u64_set(crypto_progress(), vcpu, 0);
+    CryptoReceipt *end = crypto_batches + progress - 1;
+    for (CryptoReceipt *p = end - end->index; p <= end; p++) crypto_visit(vcpu, p->site, NULL);
+}
+
+static void crypto_drain_all(void)
+{
+    int n = qemu_plugin_num_vcpus();
+    for (int i = 0; i < n; i++) crypto_drain((unsigned)i, NULL);
+}
+
+static void crypto_discon(unsigned vcpu, enum qemu_plugin_discon_type type, uint64_t from,
+                          uint64_t to, void *unused)
+{
+    (void)type;
+    (void)from;
+    (void)to;
+    crypto_drain(vcpu, unused);
+}
+
+static void crypto_exec(unsigned vcpu, void *data)
+{
+    if (crypto_slots && crypto_batches) crypto_drain(vcpu, NULL);
+    crypto_visit(vcpu, data, NULL);
+}
+
+static void crypto_instrument(struct qemu_plugin_insn *insn, CryptoSite *site)
+{
+    if (crypto_slots) {
+        qemu_plugin_register_vcpu_insn_exec_cond_cb(insn, crypto_exec,
+            peb_cfg.enabled ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS,
+            QEMU_PLUGIN_COND_NE, crypto_slot(site), site->serial, site);
+    } else {
+        /* Different processes can share a system-mode TB. Check CR3. */
+        qemu_plugin_register_vcpu_insn_exec_cb(insn, crypto_exec, QEMU_PLUGIN_CB_R_REGS, site);
+    }
+}
+
+static void crypto_batch_exec(unsigned vcpu, void *data)
+{
+    CryptoReceipt *end = data;
+    for (CryptoReceipt *p = end - end->index; p <= end; p++) crypto_visit(vcpu, p->site, NULL);
+    qemu_plugin_u64_set((qemu_plugin_u64){crypto_slots, (end->serial % CRYPTO_SLOTS) * sizeof(uint64_t)},
+                        vcpu, end->serial);
+}
+
+/* A system TB may be shared by multiple address spaces. The first
+ * matched instruction in each traversal checks the current root. Only
+ * skip previously reported sites when the entire group is known in that
+ * space. A control-register change ends the x86 translation block.
+ * On a miss, each site still requires its own dispatch and context check. */
+static void crypto_check_group(unsigned vcpu, void *data)
+{
+    CryptoReceipt *end = data, *first = end - end->index;
+    bool needed = false;
+    if (STAT_LOAD(crypto_matches) < crypto_limit) {
+        uint64_t cr3;
+        if (!read_reg(reg_cr3, NULL, &cr3)) {
+            needed = true;
+        } else {
+            uint64_t space = crypto_space(cr3);
+            for (CryptoReceipt *p = first; p <= end; p++) {
+                if (STAT_LOAD(p->site->last_space) != space) {
+                    needed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (needed) needed = crypto_visit(vcpu, first->site, end->site);
+    qemu_plugin_u64_set(qemu_plugin_scoreboard_u64(crypto_gate), vcpu, needed);
+}
+
+static gint crypto_order(gconstpointer a, gconstpointer b)
+{
+    const CryptoRef *x = a, *y = b;
+    if (x->site->pc != y->site->pc) return x->site->pc < y->site->pc ? -1 : 1;
+    return (int)x->order - (int)y->order;
+}
+
+/* An anchor in the group can stop execution, write a report or pause the
+ * guest in the middle. Preserve its exact ordering with direct callbacks. */
+static void crypto_instrument_block(GArray *refs)
+{
+    unsigned n = refs->len;
+    CryptoRef *items = (CryptoRef *)refs->data;
+    unsigned offset = 0;
+    CryptoReceipt *receipts = NULL;
+    bool group = n >= 3 && !watch_types && !trace_size && !signature_anchors && control_fd < 0;
+    if (group) {
+        g_array_sort(refs, crypto_order);
+        for (int i = 0; i < num_anchors; i++) {
+            if (!anchors[i].use_va || (anchors[i].target_va >= items[0].site->pc &&
+                anchors[i].target_va <= items[n-1].site->pc)) {
+                group = false;
+                break;
+            }
+        }
+    }
+    if (group) {
+        g_mutex_lock(&crypto_mutex);
+        if (crypto_refs + n <= CRYPTO_RECEIPTS) {
+            offset = crypto_refs;
+            crypto_refs += n;
+            receipts = crypto_batches + offset;
+            receipts[n-1].serial = ++crypto_serial;
+        }
+        g_mutex_unlock(&crypto_mutex);
+    }
+    if (!receipts) {
+        for (unsigned i = 0; i < n; i++) crypto_instrument(items[i].insn, items[i].site);
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        receipts[i].site = items[i].site;
+        receipts[i].index = i;
+    }
+    CryptoReceipt *last = receipts + n - 1;
+    if (crypto_gate) {
+        qemu_plugin_register_vcpu_insn_exec_cb(items[0].insn, crypto_check_group,
+                                               QEMU_PLUGIN_CB_R_REGS, last);
+        for (unsigned i = 1; i < n; i++)
+            qemu_plugin_register_vcpu_insn_exec_cond_cb(items[i].insn, crypto_exec,
+                QEMU_PLUGIN_CB_R_REGS, QEMU_PLUGIN_COND_NE,
+                qemu_plugin_scoreboard_u64(crypto_gate), 0, items[i].site);
+        return;
+    }
+    /* Each intermediate instruction records the reached prefix inline.
+     * The last instruction publishes the complete group only on a cache
+     * miss. If the TB exits early, drain only the recorded prefix before
+     * another group can overwrite it. No speculative site is published. */
+    qemu_plugin_register_vcpu_insn_exec_cond_cb(items[0].insn, crypto_drain,
+        QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_COND_NE, crypto_progress(), 0, NULL);
+    for (unsigned i = 0; i + 1 < n; i++)
+        qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(items[i].insn,
+            QEMU_PLUGIN_INLINE_STORE_U64, crypto_progress(), offset + i + 1);
+    qemu_plugin_u64 slot = {crypto_slots, (last->serial % CRYPTO_SLOTS) * sizeof(uint64_t)};
+    qemu_plugin_register_vcpu_insn_exec_cond_cb(items[n-1].insn, crypto_batch_exec,
+        QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_COND_NE, slot, last->serial, last);
+    qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(items[n-1].insn,
+        QEMU_PLUGIN_INLINE_STORE_U64, crypto_progress(), 0);
+}
+
+static void crypto_register_match(const CryptoMatch *m, void *data)
+{
+    if (!m->count) return;
+    CryptoBlock *block = data;
+    if (crypto_compact) {
+        for (unsigned i = 0; i < block->used; i++)
+            if (!strcmp(block->ids[i], m->id)) return;
+        if (block->used < G_N_ELEMENTS(block->ids))
+            g_strlcpy(block->ids[block->used++], m->id, sizeof(block->ids[0]));
+    }
+    CryptoInsn *last = m->evidence[m->count-1];
+    g_autoptr(GString) desc = g_string_sized_new(256 + m->count * 96);
+    json_string(desc, "disas", last->text);
+    g_string_append(desc, ",\"crypto\":{\"rule_id\":\"");
+    append_json_escaped(desc, m->id);
+    g_string_append_c(desc, '"');
+    json_string(desc, "algorithm", m->algorithm);
+    json_string(desc, "confidence", crypto_levels[m->level]);
+    json_string(desc, "scope", m->level == CRYPTO_EXACT ? "instruction" :
+                m->level == CRYPTO_HINT ? "operation" : "pattern");
+    json_string(desc, "reason", m->reason);
+    g_string_append(desc, ",\"evidence\":[");
+    for (unsigned i = 0; i < m->count; i++) {
+        const CryptoInsn *op = m->evidence[i];
+        if (i) g_string_append_c(desc, ',');
+        g_string_append(desc, "{\"rip\":");
+        json_hex_u64(desc, op->pc);
+        json_string(desc, "disas", op->text);
+        json_string_start(desc, "bytes");
+        append_hex_bytes(desc, op->bytes, op->size);
+        g_string_append_c(desc, '"');
+        if (op->op == OP_ROL)
+            g_string_append_printf(desc, ",\"rol\":%u,\"bits\":%u", op->amount, op->width);
+        if (op->op == OP_SHUFFLE) g_string_append(desc, ",\"unknown_shuffle\":true");
+        g_string_append_c(desc, '}');
+    }
+    g_string_append(desc, "]}");
+    g_mutex_lock(&crypto_mutex);
+    CryptoSite *site = g_hash_table_lookup(crypto_sites, desc->str);
+    if (!site) {
+        /* Bound speculative translations too. They do not consume the
+         * executed-match budget, and disappear when QEMU flushes the TBs. */
+        if (g_hash_table_size(crypto_sites) >= MAX(1024, crypto_limit)) {
+            STAT_ADD(crypto_site_overflow, 1);
+            g_mutex_unlock(&crypto_mutex);
+            return;
+        }
+        site = g_new0(CryptoSite, 1);
+        site->pc = last->pc;
+        site->serial = ++crypto_serial;
+        site->description = g_ref_string_new(desc->str);
+        g_hash_table_insert(crypto_sites, site->description, site);
+    }
+    g_mutex_unlock(&crypto_mutex);
+    if (!crypto_batches) {
+        crypto_instrument(last->insn, site);
+        return;
+    }
+    if (!block->refs) block->refs = g_array_sized_new(false, false, sizeof(CryptoRef), 8);
+    CryptoRef ref = {last->insn, site, block->refs->len};
+    g_array_append_val(block->refs, ref);
+}
+
+typedef struct {
+    struct qemu_plugin_insn *insn;
+    uint8_t bytes[16], size, probe;
+} CryptoRaw;
+
+#ifdef ANCHOR_WITH_CAPSTONE
+/* QEMU's one-off disassembler can open a fresh decoder for each call.
+ * Reuse one local decoder per candidate block. Only use the header ABI
+ * we built with, and always respect QEMU's instruction boundaries. */
+static struct {
+    void *handle;
+    __typeof__(&cs_open) open;
+    __typeof__(&cs_close) close;
+    __typeof__(&cs_option) option;
+    __typeof__(&cs_malloc) alloc;
+    __typeof__(&cs_free) destroy;
+    __typeof__(&cs_disasm_iter) next;
+} decoder;
+
+static void load_decoder(void)
+{
+    void *lib = dlopen("libcapstone.so." G_STRINGIFY(CS_API_MAJOR), RTLD_LOCAL | RTLD_NOW);
+    if (!lib) return;
+#define LOAD_CS(field, name) decoder.field = (__typeof__(&name))dlsym(lib, #name)
+    LOAD_CS(open, cs_open);
+    LOAD_CS(close, cs_close);
+    LOAD_CS(option, cs_option);
+    LOAD_CS(alloc, cs_malloc);
+    LOAD_CS(destroy, cs_free);
+    LOAD_CS(next, cs_disasm_iter);
+#undef LOAD_CS
+    if (!decoder.open || !decoder.close || !decoder.option || !decoder.alloc ||
+        !decoder.destroy || !decoder.next) {
+        dlclose(lib);
+        return;
+    }
+    decoder.handle = lib;
+}
+#endif
+
+static void scan_crypto(struct qemu_plugin_tb *tb)
+{
+    size_t count = qemu_plugin_tb_n_insns(tb);
+    CryptoRaw local[STACK_TB_INSNS];
+    g_autofree CryptoRaw *extra = count > STACK_TB_INSNS ? g_new(CryptoRaw, count) : NULL;
+    CryptoRaw *raw = extra ? extra : local;
+    unsigned rotations = 0, shuffles = 0, tables = 0, masks = 0, lefts = 0, rights = 0;
+    bool hardware = false;
+    for (size_t i = 0; i < count; i++) {
+        CryptoRaw *r = &raw[i];
+        r->insn = qemu_plugin_tb_get_insn(tb, i);
+        r->size = (uint8_t)qemu_plugin_insn_data(r->insn, r->bytes, sizeof(r->bytes));
+        r->probe = crypto_probe(r->bytes, r->size);
+        hardware |= r->probe == CHECK_ISA;
+        rotations += r->probe == CHECK_ROTATION;
+        lefts += r->probe == CHECK_LEFT;
+        rights += r->probe == CHECK_RIGHT;
+        shuffles += r->probe == CHECK_SHUFFLE;
+        tables += r->probe == CHECK_TABLE;
+        masks += r->probe == CHECK_MASK;
+    }
+    rotations += MIN(lefts, rights);
+    bool software = (crypto_minimum < CRYPTO_EXACT && ((rotations >= 2 && count >= 5) || masks >= 2)) ||
+                    (crypto_minimum <= CRYPTO_PARTIAL && (shuffles >= 8 || tables >= 16));
+    if (!hardware && !software) return;
+    CryptoBlock block;
+    block.used = 0;
+    block.refs = NULL;
+    /* A named ISA instruction is self-contained. Only software patterns
+     * need instruction nodes and strings for the entire candidate block. */
+    CryptoInsn *ops = software ? g_new0(CryptoInsn, count) : NULL;
+#ifdef ANCHOR_WITH_CAPSTONE
+    csh handle = 0;
+    cs_insn *decoded = NULL;
+    cs_mode mode = guest_max_addr == UINT32_MAX ? CS_MODE_32 : CS_MODE_64;
+    /* In system mode the actual code segment can also be 16-bit. Use the
+     * emulator's disassembler there, which knows the live translation mode. */
+    if (!system_emulation && decoder.handle && decoder.open(CS_ARCH_X86, mode, &handle) == CS_ERR_OK &&
+        decoder.option(handle, CS_OPT_SYNTAX, CS_OPT_SYNTAX_ATT) == CS_ERR_OK)
+        decoded = decoder.alloc(handle);
+#endif
+    size_t start = 0;
+    uint64_t next = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!software && raw[i].probe != CHECK_ISA) continue;
+        CryptoInsn single;
+        CryptoInsn *op = software ? &ops[i] : &single;
+        if (!software) single = (CryptoInsn){0};
+        op->insn = raw[i].insn;
+        op->pc = qemu_plugin_insn_vaddr(op->insn);
+        op->size = raw[i].size;
+        memcpy(op->bytes, raw[i].bytes, op->size);
+#ifdef ANCHOR_WITH_CAPSTONE
+        const uint8_t *bytes = op->bytes;
+        size_t left = op->size;
+        uint64_t address = op->pc;
+        if (decoded && decoder.next(handle, &bytes, &left, &address, decoded) && !left && *decoded->mnemonic)
+            op->text = g_strconcat(decoded->mnemonic, " ", decoded->op_str, NULL);
+#endif
+        if (!op->text) op->text = qemu_plugin_insn_disas(op->insn);
+        if (op->text) g_strstrip(op->text);
+        if (raw[i].probe == CHECK_ISA)
+            crypto_isa(op, crypto_minimum, crypto_register_match, &block);
+        if (!software) {
+            g_free(op->text);
+            continue;
+        }
+        if (!op->text || !*op->text || (i && op->pc != next)) {
+            if (i >= start + 4)
+                crypto_software(ops + start, i - start, crypto_minimum, crypto_register_match, &block);
+            start = i + (!op->text || !*op->text);
+        }
+        next = op->pc + op->size;
+    }
+    if (software && count >= start + 4)
+        crypto_software(ops + start, count - start, crypto_minimum, crypto_register_match, &block);
+    if (block.refs) {
+        crypto_instrument_block(block.refs);
+        g_array_unref(block.refs);
+    }
+    if (ops) {
+        for (size_t i = 0; i < count; i++) g_free(ops[i].text);
+        g_free(ops);
+    }
+#ifdef ANCHOR_WITH_CAPSTONE
+    if (decoded) decoder.destroy(decoded, 1);
+    if (handle) decoder.close(&handle);
+#endif
+}
+
 static void flush_callsites(void *userdata)
 {
     (void)userdata;
     g_hash_table_remove_all(callsite_pool);
+    if (crypto_batches) {
+        if (crypto_slots) crypto_drain_all();
+        crypto_refs = 0;
+    }
+    if (crypto_sites) g_hash_table_remove_all(crypto_sites);
 }
 
 static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, uint64_t tb_addr,
@@ -4197,6 +4717,8 @@ static void scan_signatures(struct qemu_plugin_tb *tb, size_t count, uint64_t tb
 static void vcpu_tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
 {
     (void)userdata;
+    if (G_UNLIKELY(crypto_enabled && STAT_LOAD(crypto_matches) < crypto_limit))
+        scan_crypto(tb);
     /* With live controls a disabled anchor may be rearmed while this TB
      * is already cached, so it must retain its execution callback. */
     uint32_t active = control_fd >= 0 ? configured_anchors : (STAT_LOAD(active_anchors) | linked_targets);
@@ -4311,6 +4833,13 @@ static const char *explain_anchor(const AnchorConfig *ac)
 
 static void append_statistics(GString *json, uint32_t mask)
 {
+    if (crypto_enabled) {
+        uint64_t n = STAT_LOAD(crypto_matches);
+        g_string_append_printf(json, ",\"crypto_matches\":%llu,\"crypto_limit_reached\":%s,"
+                               "\"crypto_site_overflow\":%llu", (unsigned long long)n,
+                               n >= crypto_limit ? "true" : "false",
+                               (unsigned long long)STAT_LOAD(crypto_site_overflow));
+    }
     bool running = g_atomic_int_get(&writer_running);
     if (running) g_mutex_lock(&writer_mutex);
     uint64_t queued = writer_bytes, peak = writer_peak_bytes;
@@ -4591,6 +5120,11 @@ static void free_config(void)
         free_expr(anchor->condition);
     }
     num_anchors = 0;
+    g_clear_pointer(&crypto_batches, g_free);
+    g_clear_pointer(&crypto_sites, g_hash_table_destroy);
+    g_clear_pointer(&crypto_seen, g_hash_table_destroy);
+    g_clear_pointer(&crypto_module, g_free);
+    g_clear_pointer(&crypto_process, g_free);
     g_clear_pointer(&dump_dir, g_free);
     g_clear_pointer(&log_path, g_free);
     g_clear_pointer(&report_path, g_free);
@@ -4615,6 +5149,7 @@ static void plugin_atexit_cb(void *userdata)
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     (void)userdata;
 
+    if (crypto_slots && crypto_batches) crypto_drain_all();
     stop_control();
 
     if (g_atomic_int_get(&writer_running)) {
@@ -4670,6 +5205,17 @@ static void plugin_atexit_cb(void *userdata)
     }
     g_mutex_unlock(&log_mutex);
 
+#ifdef ANCHOR_WITH_CAPSTONE
+    if (decoder.handle) dlclose(decoder.handle);
+#endif
+    if (crypto_gate) {
+        qemu_plugin_scoreboard_free(crypto_gate);
+        crypto_gate = NULL;
+    }
+    if (crypto_slots) {
+        qemu_plugin_scoreboard_free(crypto_slots);
+        crypto_slots = NULL;
+    }
     if (callsite_pool) {
         g_hash_table_destroy(callsite_pool);
         callsite_pool = NULL;
@@ -4844,7 +5390,8 @@ static void replace_string(char **dest, const char *val)
 static const struct { const char *key; bool *value; } global_flags[] = {
     { "dedup", &dedup_enabled }, { "entropy", &opt_entropy }, { "sha256", &opt_sha256 },
     { "fsync_every", &opt_fsync_every }, { "async_write", &opt_async_write },
-    { "peb_walk", &peb_cfg.enabled }
+    { "peb_walk", &peb_cfg.enabled }, { "crypto", &crypto_enabled },
+    { "crypto_compact", &crypto_compact }
 };
 
 static const struct { const char *key; uint64_t *value; } offsets[] = {
@@ -4859,6 +5406,7 @@ static bool global_key(const char *key)
     static const char *const other[] = {
         "out", "dumpdir", "sock", "control", "report", "report_bytes",
         "guest_bits", "peb_ttl", "queue_bytes", "dedup_entries",
+        "crypto_limit", "crypto_min", "crypto_module", "crypto_process",
         "history_bytes", "write_retries", "retry_ms", "zstd_level", NULL
     };
     for (size_t i = 0; i < G_N_ELEMENTS(global_flags); i++)
@@ -4943,6 +5491,18 @@ static bool parse_global(const char *key, const char *val)
         double seconds;
         if (!parse_double_opt(val, &seconds) || seconds * 1e6 >= 0x1p63) return false;
         peb_cfg.ttl_us = (gint64)(seconds * 1e6);
+    } else if (!strcmp(key, "crypto_limit")) {
+        return parse_u64_opt(val, &crypto_limit) && crypto_limit && crypto_limit <= 65536;
+    } else if (!strcmp(key, "crypto_min")) {
+        for (size_t i = 0; i < G_N_ELEMENTS(crypto_levels); i++) {
+            if (!strcmp(val, crypto_levels[i])) { crypto_minimum = (CryptoLevel)i; return true; }
+        }
+        return false;
+    } else if (!strcmp(key, "crypto_module") || !strcmp(key, "crypto_process")) {
+        if (!*val || !g_utf8_validate(val, -1, NULL)) return false;
+        char **filter = !strcmp(key, "crypto_module") ? &crypto_module : &crypto_process;
+        g_free(*filter);
+        *filter = g_utf8_casefold(val, -1);
     } else if (!strcmp(key, "dedup_entries")) {
         return parse_u64_opt(val, &dedup_limit);
     } else if (!strcmp(key, "queue_bytes")) {
@@ -5369,8 +5929,12 @@ static int parse_options(int argc, char **argv, bool check_only)
             }
         }
     }
-    if (!num_anchors) {
-        fprintf(stderr, "[anchor] No anchors configured (specify sig=, va= or module= with rva=)\n");
+    if (crypto_enabled && !peb_cfg.enabled && (crypto_module || crypto_process)) {
+        fprintf(stderr, "[anchor] crypto_module and crypto_process require peb_walk=1\n");
+        return -1;
+    }
+    if (!num_anchors && !crypto_enabled) {
+        fprintf(stderr, "[anchor] No anchors configured (specify sig=, va=, module= with rva= or crypto=1)\n");
         return -1;
     }
     for (int i = 0; i < num_anchors; i++)
@@ -5464,6 +6028,22 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
     }
     start_us = g_get_monotonic_time();
     callsite_pool = g_hash_table_new_full(callsite_hash, same_callsite, NULL, free_callsite_data);
+    if (crypto_enabled) {
+        if (!system_emulation) {
+#ifdef ANCHOR_WITH_CAPSTONE
+            load_decoder();
+#endif
+            crypto_slots = qemu_plugin_scoreboard_new(sizeof(uint64_t) * (CRYPTO_SLOTS + 1));
+            qemu_plugin_register_vcpu_syscall_ret_cb(id, crypto_syscall_return, NULL);
+        }
+        if (crypto_limit >= 3 && (system_emulation || !peb_cfg.enabled)) {
+            crypto_batches = g_new0(CryptoReceipt, CRYPTO_RECEIPTS);
+            if (system_emulation) crypto_gate = qemu_plugin_scoreboard_new(sizeof(uint64_t));
+            else qemu_plugin_register_vcpu_discon_cb(id, QEMU_PLUGIN_DISCON_ALL, crypto_discon, NULL);
+        }
+        crypto_sites = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, crypto_site_free);
+        crypto_seen = g_hash_table_new_full(crypto_key_hash, crypto_key_equal, crypto_key_free, NULL);
+    }
     bool needs_writer = false;
     for (int index = 0; index < num_anchors; index++) {
         AnchorConfig *anchor = &anchors[index];
@@ -5482,21 +6062,31 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         trace_rings = g_ptr_array_new_with_free_func(g_free);
         trace_slots = qemu_plugin_scoreboard_new(sizeof(TraceSlot));
     }
-    if (trace_slots || thread_state) qemu_plugin_register_vcpu_exit_cb(id, vcpu_exit_cb, NULL);
+    if (trace_slots || thread_state || (crypto_slots && crypto_batches))
+        qemu_plugin_register_vcpu_exit_cb(id, vcpu_exit_cb, NULL);
     if (opt_async_write && needs_writer && !opt_fsync_every && queue_bytes_limit) {
         g_atomic_int_set(&writer_running, 1);
         writer_thread = g_thread_new("anchor-writer", writer_thread_func, NULL);
     }
 
-    g_autofree char *start_msg = g_strdup_printf(
+    g_autoptr(GString) start_msg = g_string_sized_new(320);
+    g_string_printf(start_msg,
         "{\"ts\":%lld,\"pid\":%d,\"event\":\"plugin_start\",\"status\":\"running\","
-        "\"schema_version\":2,\"async_write\":%s,\"writer_active\":%s,\"entropy\":%s,\"sha256\":%s}",
+        "\"schema_version\":2,\"async_write\":%s,\"writer_active\":%s,\"entropy\":%s,\"sha256\":%s",
         (long long)g_get_real_time(), (int)getpid(),
         opt_async_write ? "true" : "false",
         g_atomic_int_get(&writer_running) ? "true" : "false",
         opt_entropy ? "true" : "false",
         opt_sha256 ? "true" : "false");
-    log_json_line(start_msg);
+    if (crypto_enabled) {
+        g_string_append_printf(start_msg, ",\"crypto\":true,\"crypto_min\":\"%s\",\"crypto_limit\":%llu,"
+                               "\"crypto_compact\":%s", crypto_levels[crypto_minimum],
+                               (unsigned long long)crypto_limit, crypto_compact ? "true" : "false");
+        if (crypto_module) json_string(start_msg, "crypto_module", crypto_module);
+        if (crypto_process) json_string(start_msg, "crypto_process", crypto_process);
+    }
+    g_string_append_c(start_msg, '}');
+    log_json_line(start_msg->str);
     if (control_path) control_thread = g_thread_new("anchor-control", control_main, NULL);
 
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init_cb, NULL);
@@ -5522,7 +6112,13 @@ int main(int argc, char **argv)
         argv[1] = config;
     }
     bool ok = parse_options(argc - 1, argv + 1, true) == 0;
-    if (ok) printf("[anchor] OK: anchors=%d guest_bits=%d\n", num_anchors, peb_cfg.guest_bits);
+    if (ok) {
+        printf("[anchor] OK: anchors=%d guest_bits=%d", num_anchors, peb_cfg.guest_bits);
+        if (crypto_enabled) printf(" crypto=1 crypto_min=%s crypto_limit=%llu crypto_compact=%d",
+                                   crypto_levels[crypto_minimum], (unsigned long long)crypto_limit,
+                                   (int)crypto_compact);
+        putchar('\n');
+    }
     free_config();
     return ok ? 0 : 1;
 }
@@ -5567,6 +6163,20 @@ static const char *const report_template[] = {
     ".item .name{display:flex;gap:8px;align-items:center;min-width:0;font:600 13px var(--mono)}\n"
     ".cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.item code{color:var(--dim);font-size:12px}\n"
     ".item .n{color:var(--dim);font:12px var(--mono)}.item .addr{font:12px var(--mono);color:var(--dim)}\n"
+    ".finding{--tone:var(--mint)}.finding.exact{--tone:var(--blue)}.finding.partial{--tone:var(--amber)}.finding.hint{--tone:var(--dim)}\n"
+    ".finding .name,.finding .rule,.finding .grade{color:var(--tone)}\n"
+    ".item .rule{font:11px/1.5 var(--mono);letter-spacing:.25px}.item .level{font-size:11px;text-align:right}\n"
+    ".item.finding[aria-current=true]{box-shadow:inset 3px 0 var(--tone)}\n"
+    "#signals{display:grid;grid-template-columns:1fr 1fr;gap:9px}\n",
+    "#reason:not(:empty){border-left:3px solid var(--tone);background:var(--pane);padding:14px 18px;margin:6px 0 16px;border-radius:0 9px 9px 0}\n"
+    "#reason p{margin:8px 0 0;max-width:83ch;overflow-wrap:anywhere}#reason .rule{font-weight:600;overflow-wrap:anywhere}\n"
+    "#reason .grade{font-weight:550;font-size:13px}.op{color:#90e6ca;font-weight:600}\n"
+    ".asm .turn{background:#1c302f}.asm .turn .op,.asm .rotation{color:#f5ca94}\n"
+    ".asm td{padding:9px 14px}.asm .encoding{color:var(--dim);font-size:12px}.asm .rotation{font-size:12px;white-space:nowrap}\n"
+    ".asm tr:hover{background:#233b4a}.asm td:first-child{white-space:nowrap}\n"
+    "@media(max-width:980px){.asm .encoding{display:none}.asm td,.asm th{padding:8px}.asm td{font-size:12px}}\n"
+    "@media(max-width:760px){.asm .rotation{white-space:normal}.asm td:first-child{white-space:normal}.asm td{font-size:11px}\n"
+    " #signals{gap:6px}.filters:has(#signals:not([hidden])){padding:9px}.filters:has(#signals:not([hidden])) select{padding:4px 6px}}\n"
     ".dot{height:7px;width:7px;border-radius:50%;background:currentColor;flex:none}\n",
     "footer{padding:10px 18px;border-top:1px solid var(--line);gap:6px}footer button,.small{padding:3px 9px;font-size:12px}\n"
     "article{overflow:auto;padding:24px clamp(18px,2.4vw,42px) 36px;scrollbar-color:#345064 transparent}\n"
@@ -5618,12 +6228,16 @@ static const char *const report_template[] = {
     "<input class=\"wide\" type=\"search\" id=\"query\" placeholder=\"Якорь, адрес, инструкция…\" aria-label=\"Поиск по событиям\">\n"
     "<select id=\"module\" aria-label=\"Модуль\"></select><select id=\"thread\" aria-label=\"Процесс и поток\"></select>\n"
     "<select id=\"kind\" class=\"wide\" aria-label=\"Тип события\"><option value=\"\">Все события</option><option value=\"hit\">Якоря</option><option value=\"write\">Записи</option><option value=\"read\">Чтения</option><option value=\"error\">Ошибки</option></select>\n"
+    "<div id=\"signals\" class=\"wide\" hidden>\n"
+    "<select id=\"algorithm\" aria-label=\"Алгоритм\"></select><select id=\"confidence\" aria-label=\"Уверенность\"></select>\n"
+    "</div>\n"
     "</div>\n"
     "<div id=\"list\" aria-label=\"Лента событий\"></div>\n"
     "<footer><span id=\"range\"></span><button class=\"push\" id=\"back\" aria-label=\"Назад\">←</button><button id=\"forward\" aria-label=\"Вперёд\">→</button></footer>\n"
     "</aside>\n"
     "<article id=\"details\"><div id=\"focus\">\n"
     "<div id=\"headline\" class=\"row\"></div><div class=\"row\" id=\"meta\"></div><div id=\"links\" class=\"row\"></div>\n"
+    "<div id=\"reason\"></div>\n"
     "<div id=\"tabs\" class=\"tabs\" role=\"tablist\"></div>\n"
     "<div id=\"content\"></div>\n"
     "<details id=\"stats\" class=\"box pad\"><summary>Статистика плагина</summary><pre></pre></details>\n"
@@ -5636,7 +6250,21 @@ static const char *const report_template[] = {
     "const maxImage = 512 * 1024 * 1024;\n"
     "const fileName = path => String(path || '').split('/').pop();\n"
     "const keyOf = h => [h.host_pid || 0, h.generation || 0, h.anchor, h.hit].join('/');\n"
-    "const anchorName = h => h.name || '#' + h.anchor;\n"
+    "const isFinding = h => h.event === 'crypto_match';\n"
+    "const levels = {exact:'Точная инструкция', strong:'Сильное сходство', partial:'Частичное сходство', hint:'Общий признак'};\n"
+    "const anchorName = h => isFinding(h) ? h.crypto.algorithm : h.name || '#' + h.anchor;\n"
+    "const evidenceKey = (h, rip, bytes) => [h.host_pid || 0,h.cr3 || 0,rip,bytes].join('/');\n"
+    "function validFinding(h) {\n"
+    "  const x = h.crypto;\n"
+    "  return !!x && typeof x === 'object' && typeof x.rule_id === 'string' && typeof x.reason === 'string' &&\n"
+    "    typeof x.algorithm === 'string' && typeof x.confidence === 'string' && Object.hasOwn(levels,x.confidence) &&\n"
+    "    Number.isSafeInteger(h.match) && h.match > 0 && Array.isArray(x.evidence) &&\n"
+    "    x.evidence.length >= 1 && x.evidence.length <= 96 && x.evidence.every(v => v &&\n"
+    "      typeof v.rip === 'string' && /^0x[0-9a-f]{1,16}$/i.test(v.rip) && typeof v.disas === 'string' &&\n"
+    "      typeof v.bytes === 'string' && /^(?:[0-9a-f]{2}){1,16}$/i.test(v.bytes) &&\n"
+    "      (v.rol == null || ([32,64].includes(v.bits) && Number.isInteger(v.rol) && v.rol>=0 && v.rol<v.bits))) &&\n",
+    "    x.evidence[x.evidence.length-1].rip === h.rip;\n"
+    "}\n"
     "const thread = h => (h.pid || h.host_pid || '—') + ' / ' + (h.tid || 'CPU ' + h.vcpu);\n"
     "const pc = h => h.module && h.rva ? h.module + '+' + h.rva : h.rip || h.pc || '—';\n"
     "const dumpList = h => !h ? [] : [\n"
@@ -5647,6 +6275,7 @@ static const char *const report_template[] = {
     "const hexText = bytes => Array.from(bytes, hex).join('');\n"
     "const validSize = n => Number.isSafeInteger(n) && n >= 0 && n <= maxImage;\n"
     "function locationKey(h) {\n"
+    "  if (isFinding(h)) return JSON.stringify(['crypto',h.crypto.rule_id,pc(h).toLowerCase()]);\n"
     "  return JSON.stringify([anchorName(h), h.access || 'hit', pc(h).toLowerCase()]);\n"
     "}\n"
     "function regValue(h, name) {\n"
@@ -5664,6 +6293,12 @@ static const char *const report_template[] = {
     "function differences(a, b) {\n"
     "  const changes = [];\n"
     "  if (!b) return ['нет пары'];\n"
+    "  if (isFinding(a)) {\n"
+    "    if (a.crypto.confidence !== b.crypto.confidence) changes.push('уверенность');\n"
+    "    const bytes = x => x.crypto.evidence.map(v => v.bytes).join('/');\n"
+    "    if (bytes(a) !== bytes(b)) changes.push('инструкции');\n"
+    "    return changes;\n"
+    "  }\n"
     "  if (a.access) {\n"
     "    for (const k of ['offset', 'size', 'value_hex', 'previous_hex']) {\n"
     "      if (a[k] !== b[k]) changes.push(k);\n"
@@ -5710,6 +6345,7 @@ static const char *const report_template[] = {
     "    this.rows = []; this.files = new Map(); this.parts = new Map(); this.local = new Map();\n"
     "    this.byHit = new Map(); this.tails = new Map(); this.prev = new Map(); this.next = new Map();\n"
     "    this.exits = []; this.start = null; this.bad = 0;\n"
+    "    this.findings = []; this.related = new Map();\n"
     "  }\n"
     "  add(row) {\n"
     "    if (!row || typeof row.event !== 'string') throw Error('Нет поля event');\n"
@@ -5725,15 +6361,16 @@ static const char *const report_template[] = {
     "      if (!Array.isArray(row.history_after)) throw Error('Нет блоков');\n"
     "      this.tails.set(keyOf(row), row);\n"
     "    }\n"
-    "    else if (row.event === 'anchor_hit' || row.event === 'memory_access') {\n"
-    "      if (!Number.isSafeInteger(row.ts) || !Number.isSafeInteger(row.hit) ||\n"
-    "          !Number.isSafeInteger(row.anchor) || typeof row.rip !== 'string' ||\n"
+    "    else if (isFinding(row) || row.event === 'anchor_hit' || row.event === 'memory_access') {\n"
+    "      if (!Number.isSafeInteger(row.ts) || typeof row.rip !== 'string' ||\n"
+    "          (isFinding(row) ? !validFinding(row) : !Number.isSafeInteger(row.hit) || !Number.isSafeInteger(row.anchor)) ||\n"
     "          [row.name,row.module,row.rva,row.process].some(s => s != null && typeof s !== 'string') ||\n"
     "          dumpList(row).some(([, d]) => !d || typeof d !== 'object') ||\n"
     "          (row.history && !Array.isArray(row.history)) || (row.callstack && !Array.isArray(row.callstack))) {\n"
     "        throw Error('Неверное событие');\n"
     "      }\n"
     "      this.rows.push(row);\n",
+    "      if (isFinding(row)) { this.findings.push(row); return; }\n"
     "      if (row.event === 'anchor_hit') this.byHit.set(keyOf(row), row);\n"
     "      for (const [, d] of dumpList(row)) {\n"
     "        if (!d || !d.dump_path) continue;\n"
@@ -5743,11 +6380,26 @@ static const char *const report_template[] = {
     "    }\n"
     "  }\n"
     "  finish() {\n"
-    "    this.rows.sort((a, b) => a.ts - b.ts || a.anchor - b.anchor ||\n"
-    "      a.hit - b.hit || (a.watch_event || 0) - (b.watch_event || 0));\n"
+    "    this.rows.sort((a, b) => a.ts - b.ts || (a.anchor ?\? -1) - (b.anchor ?\? -1) ||\n"
+    "      (a.hit || a.match) - (b.hit || b.match) || (a.watch_event || 0) - (b.watch_event || 0));\n"
+    "    if (this.findings.length && this.byHit.size) {\n"
+    "      // Only index instructions for which there is an actual anchor. Compare\n"
+    "      // the instruction bytes too, since an address can be reused by new code.\n"
+    "      const wanted = new Map();\n"
+    "      for (const h of this.byHit.values()) if (h.insn_hex)\n"
+    "        wanted.set(evidenceKey(h, h.rip, h.insn_hex), []);\n"
+    "      for (const h of this.findings) for (const v of h.crypto.evidence) {\n"
+    "        const links = wanted.get(evidenceKey(h,v.rip,v.bytes));\n"
+    "        if (links) links.push(h);\n"
+    "      }\n"
+    "      for (const h of this.byHit.values()) {\n"
+    "        const links = wanted.get(evidenceKey(h,h.rip,h.insn_hex));\n"
+    "        if (links && links.length) this.related.set(h,links);\n"
+    "      }\n"
+    "    }\n"
     "    const last = new Map();\n"
     "    for (const h of this.rows) {\n"
-    "      if (h.access) continue;\n"
+    "      if (h.access || isFinding(h)) continue;\n"
     "      const k = [h.host_pid, h.generation, h.anchor, h.cr3, thread(h)].join('/');\n"
     "      if (last.has(k)) this.prev.set(h, last.get(k));\n"
     "      last.set(k, h);\n"
@@ -5807,7 +6459,7 @@ static const char *const report_template[] = {
     "  const plain = name.endsWith('.zst') && run.local.get(name.slice(0, -4));\n"
     "  const file = plain || run.local.get(name);\n"
     "  if (!file) throw Error('Добавь файл ' + name + ' через «Выбрать дампы»');\n"
-    "  let stream = file.stream();\n"
+    "  let stream = file.stream();\n",
     "  if (!plain && d.compression === 'zstd') {\n"
     "    try { stream = stream.pipeThrough(new DecompressionStream('zstd')); }\n"
     "    catch (_) { throw Error('Распакуй ' + name + ' и добавь файл без .zst'); }\n"
@@ -5877,8 +6529,8 @@ static const char *const report_template[] = {
     "    return b;\n"
     "  };\n"
     "  const fmt = n => Number(n).toLocaleString('ru-RU');\n"
-    "  const label = h => anchorName(h) + ' · ' + h.hit;\n"
-    "  const type = h => h.access === 'write' ? 'Запись' : h.access ? 'Чтение' : 'Якорь';\n"
+    "  const label = h => anchorName(h) + ' · ' + (isFinding(h) ? h.match : h.hit);\n"
+    "  const type = h => isFinding(h) ? 'Криптография' : h.access === 'write' ? 'Запись' : h.access ? 'Чтение' : 'Якорь';\n"
     "  const hasError = h => h.watch_error || h.link_error || dumpList(h).some(([, d]) => d.dump_error);\n"
     "  const info = s => { $('notice').textContent = s; $('notice').hidden = !s; resize(); };\n"
     "  const resize = () => document.documentElement.style.setProperty('--top', $('notice').offsetHeight +\n"
@@ -5905,7 +6557,8 @@ static const char *const report_template[] = {
     "    comparison = second ? pairRuns(active, second) : null;\n"
     "    $('compare').hidden = !comparison;\n"
     "    $('status').textContent = 'Срабатывания ' + fmt(active.byHit.size) + '  ·  Память ' +\n"
-    "      fmt(active.rows.length - active.byHit.size);\n"
+    "      fmt(active.rows.length - active.byHit.size - active.findings.length) +\n"
+    "      (active.findings.length ? '  ·  Криптография ' + fmt(active.findings.length) : '');\n"
     "    $('status').title = active.start ? new Date(active.start.ts / 1000).toLocaleString('ru-RU') : '';\n"
     "    if (comparison) {\n"
     "      const pairs = [...comparison.pairs.values()];\n"
@@ -5913,7 +6566,16 @@ static const char *const report_template[] = {
     "        '  ·  с отличиями ' + fmt(pairs.filter(x => x.other && x.changes.length).length) +\n"
     "        '  ·  без пары здесь ' + fmt(pairs.filter(x => !x.other).length) + '  ·  там ' + fmt(comparison.extra.length);\n"
     "    }\n"
-    "    $('kind').querySelectorAll('[data-compare]').forEach(x => x.remove());\n"
+    "    $('kind').querySelectorAll('[data-compare], [data-finding]').forEach(x => x.remove());\n"
+    "    const findings = active.findings;\n"
+    "    $('signals').hidden = !findings.length;\n"
+    "    if (findings.length) {\n"
+    "      const option = new Option('Криптография (' + fmt(findings.length) + ')','crypto');\n"
+    "      option.dataset.finding = '1';\n"
+    "      $('kind').add(option,1);\n"
+    "      populate('algorithm','Все алгоритмы',findings.map(h => h.crypto.algorithm));\n"
+    "      populate('confidence','Все уровни',findings.map(h => levels[h.crypto.confidence]));\n"
+    "    }\n"
     "    if (second) for (const [k,v] of [['diff','Есть отличия'], ['missing','Нет пары']]) {\n"
     "      const option = new Option(v, k); option.dataset.compare = '1'; $('kind').add(option);\n"
     "    }\n"
@@ -5922,22 +6584,31 @@ static const char *const report_template[] = {
     "    $('stats').querySelector('pre').textContent = JSON.stringify([active.start, ...active.exits].filter(Boolean), null, 2);\n"
     "    $('stats').hidden = !active.start && !active.exits.length;\n"
     "    const bad = active.bad + (second ? second.bad : 0);\n"
-    "    info(bad ? 'Не удалось прочитать записей: ' + bad : '');\n"
+    "    const warnings = [];\n"
+    "    if (bad) warnings.push('Не удалось прочитать записей ' + bad + '.');\n"
+    "    if (active.exits.some(x => x.crypto_limit_reached)) warnings.push('Достигнут лимит находок crypto_limit.');\n"
+    "    if (active.exits.some(x => x.crypto_site_overflow)) warnings.push('Часть кода не проверена из-за лимита мест наблюдения.');\n"
+    "    info(warnings.join(' '));\n"
     "    clear(preferred);\n"
     "  }\n"
     "  function clear(preferred) {\n"
-    "    for (const id of ['query', 'kind', 'thread', 'module']) $(id).value = '';\n"
+    "    for (const id of ['query', 'kind', 'thread', 'module', 'algorithm', 'confidence']) $(id).value = '';\n"
     "    filter(preferred);\n"
     "  }\n"
     "  function filter(preferred) {\n"
     "    const q = $('query').value.toLowerCase().trim(), m = $('module').value, t = $('thread').value, k = $('kind').value;\n"
+    "    const alg = $('algorithm').value, grade = $('confidence').value;\n"
     "    filtered = active.rows.filter(h => {\n"
+    "      const c = isFinding(h) && h.crypto;\n"
+    "      if ((alg && (!c || alg !== c.algorithm)) || (grade && (!c || grade !== levels[c.confidence]))) return false;\n"
     "      if ((m && h.module !== m) || (t && thread(h) !== t)) return false;\n"
     "      if (k === 'error') { if (!hasError(h)) return false; }\n"
     "      else if (k === 'diff' || k === 'missing') {\n"
     "        const pair = comparison.pairs.get(h);\n"
     "        if (k === 'diff' ? !pair.other || !pair.changes.length : pair.other) return false;\n"
-    "      } else if (k && k !== (h.access || 'hit')) return false;\n"
+    "      } else if (k && k !== (c ? 'crypto' : h.access || 'hit')) return false;\n",
+    "      if (q && c && ([c.rule_id,c.algorithm,c.reason,levels[c.confidence]].join(' ').toLowerCase().includes(q) ||\n"
+    "          c.evidence.some(v => [v.rip,v.disas,v.bytes].join(' ').toLowerCase().includes(q)))) return true;\n"
     "      return !q || [anchorName(h), h.rip, pc(h), h.process, h.disas, h.symbol, h.access_va, h.dump_va,\n"
     "        h.value_hex, h.pid, h.tid, h.hit, ...dumpList(h).map(([name]) => name)].join(' ').toLowerCase().includes(q);\n"
     "    });\n"
@@ -5956,12 +6627,18 @@ static const char *const report_template[] = {
     "      const b = button('', () => select(row), 'item');\n"
     "      b.dataset.index = String($('list').childElementCount + start);\n"
     "      const n = el('span', 'name');\n"
-    "      const color = hasError(row) ? 'err' : row.access === 'write' ? 'warn' : row.access ? 'blue' : 'mint';\n"
+    "      const color = hasError(row) ? 'err' : isFinding(row) ? 'grade' : row.access === 'write' ? 'warn' : row.access ? 'blue' : 'mint';\n"
     "      n.append(el('span', 'dot ' + color), el('span', 'cut', row.access ? type(row) + ' +' + row.offset : label(row)));\n"
     "      const pair = comparison && comparison.pairs.get(row);\n"
     "      const flag = pair && pair.changes.length ? (pair.other ? ' ≠' : ' ∅') : '';\n"
     "      b.append(n, el('span', 'n', now(row) + flag), el('span', 'addr cut', pc(row)),\n"
     "               el('code', '', row.tid ? 'TID ' + row.tid : 'CPU ' + row.vcpu));\n"
+    "      if (isFinding(row)) {\n"
+    "        const c = row.crypto;\n"
+    "        b.classList.add('finding',c.confidence);\n"
+    "        b.append(el('span','rule cut',c.rule_id),el('span','level grade',levels[c.confidence]));\n"
+    "        b.title = c.reason;\n"
+    "      }\n"
     "      $('list').append(b);\n"
     "    }\n"
     "    select(h || filtered[start]);\n"
@@ -5986,16 +6663,26 @@ static const char *const report_template[] = {
     "      }\n"
     "    }\n"
     "    $('details').scrollTop = 0;\n"
-    "    for (const id of ['headline', 'meta', 'links', 'tabs', 'content']) $(id).replaceChildren();\n"
+    "    for (const id of ['headline', 'meta', 'links', 'reason', 'tabs', 'content']) $(id).replaceChildren();\n"
     "    rendering++;\n"
     "    if (!h) {\n"
     "      $('content').append(el('div', 'box hint', active.rows.length ? 'По этим фильтрам событий нет.' :\n"
+    "        active.start && active.start.crypto ? 'Совпадений нет. Проверь фильтры, уровень crypto_min и доступность инструкций.' :\n"
     "        'Якоря не сработали. Счётчики по каждому якорю есть в статистике плагина.'));\n"
     "      return;\n"
     "    }\n"
-    "    $('headline').append(el('h2','',pc(h)), el('span','badge',type(h) + ' · ' + label(h)),\n"
-    "                         el('span','push dim mono',now(h)));\n"
-    "    const fields = [h.process, h.module && h.rip, h.disas, h.symbol, 'CPU ' + h.vcpu,\n"
+    "    const c = isFinding(h) && h.crypto;\n"
+    "    $('headline').append(el('h2','',c ? c.algorithm : pc(h)),\n"
+    "      el('span','badge',c ? (c.confidence === 'exact' ? 'Инструкция' : c.confidence === 'hint' ? 'Операция' : 'Гипотеза') +\n"
+    "        ' · ' + h.match : type(h) + ' · ' + label(h)),el('span','push dim mono',now(h)));\n"
+    "    if (c) {\n"
+    "      const panel = $('reason'), bar = el('div','row');\n"
+    "      panel.className = 'finding ' + c.confidence;\n"
+    "      bar.append(el('code','rule',c.rule_id), el('span','grade',levels[c.confidence]));\n"
+    "      panel.append(bar,el('p','',c.reason));\n"
+    "      if (c.confidence === 'exact') panel.append(el('p','dim','Совпала инструкция. Её могут применять и в других алгоритмах.'));\n"
+    "    }\n"
+    "    const fields = [h.process, c && pc(h), h.module && h.rip, !c && h.disas, h.symbol, 'CPU ' + h.vcpu,\n"
     "      h.pid && 'PID ' + h.pid, h.tid && 'TID ' + h.tid, h.host_pid && 'QEMU ' + h.host_pid,\n"
     "      h.onchange && 'onchange ' + (h.previous_value ? h.previous_value + ' → ' : '') + h.onchange,\n"
     "      h.watch_error, h.link_error];\n"
@@ -6005,15 +6692,18 @@ static const char *const report_template[] = {
     "      pair.other ? 'Пара ' + pc(pair.other) + ' · ' + label(pair.other) +\n"
     "        (pair.changes.length ? '  ·  Отличия: ' + pair.changes.join(', ') : '  ·  Совпадает') : 'Во втором запуске нет пары'));\n"
     "    for (const [title, dest] of [['К якорю',active.source(h)], ['К выходу',active.next.get(h)]]) {\n"
-    "      if (dest) $('links').append(button(title + ' · ' + label(dest), () => jump(dest), 'small'));\n"
+    "      if (dest) $('links').append(button(title + ' · ' + label(dest), () => jump(dest), 'small'));\n",
     "    }\n"
+    "    for (const dest of active.related.get(h) || [])\n"
+    "      $('links').append(button(dest.crypto.algorithm + ' · ' + dest.crypto.rule_id, () => jump(dest), 'small'));\n"
     "    const names = [];\n"
+    "    if (c) names.push(['evidence','Инструкции · ' + c.evidence.length]);\n"
     "    if (h.access) names.push(['access','Доступ к памяти']);\n"
     "    if (dumpList(h).length) names.push(['memory','Память']);\n"
     "    if (h.regs || h.values || h.saved) names.push(['regs','Регистры и значения']);\n"
     "    if (h.callstack || h.stack || h.history || h.history_after_requested) names.push(['trace','Стек и путь']);\n"
     "    names.push(['json','JSON']);\n",
-    "    if (!names.some(x => x[0] === tab) || tab === 'access') tab = names[0][0];\n"
+    "    if (c || !names.some(x => x[0] === tab) || tab === 'access') tab = names[0][0];\n"
     "    for (const [id, title] of names) {\n"
     "      const b = button(title, () => { tab = id; draw(); });\n"
     "      b.dataset.tab = id; b.setAttribute('role','tab'); $('tabs').append(b);\n"
@@ -6027,6 +6717,26 @@ static const char *const report_template[] = {
     "    if (tab === 'memory') memory(h, token).catch(e => {\n"
     "      if (token === rendering) body.append(el('p','err',e.message));\n"
     "    });\n"
+    "    if (tab === 'evidence') {\n"
+    "      const turns = h.crypto.evidence.some(x => x.rol != null || x.unknown_shuffle);\n"
+    "      const box = el('div','box asm'), t = el('table'), head = el('tr');\n"
+    "      for (const name of ['Адрес','Инструкция','Байты',...(turns ? ['Поворот влево'] : [])])\n"
+    "        head.append(el('th',name === 'Байты' ? 'encoding' : '',name));\n"
+    "      t.append(head);\n"
+    "      for (const v of h.crypto.evidence) {\n"
+    "        const turn = v.rol != null || v.unknown_shuffle;\n"
+    "        const line = el('tr', turn ? 'turn' : ''), asm = el('td','');\n"
+    "        const mnemonic = v.disas.trim().split(/\\s+/)[0];\n"
+    "        asm.append(el('span','op',mnemonic), document.createTextNode(v.disas.trim().slice(mnemonic.length)));\n"
+    "        const amount = v.unknown_shuffle ? 'Маска неизвестна' : v.rol != null ? v.rol + ' из ' + v.bits + ' бит' : '';\n"
+    "        line.append(el('td','',v.rip),asm,el('td','encoding',v.bytes.match(/../g).join(' ')));\n"
+    "        if (turns) line.append(el('td','rotation',amount));\n"
+    "        t.append(line);\n"
+    "      }\n"
+    "      box.append(t);\n"
+    "      body.append(box,el('p','dim','Показаны инструкции, по которым сработало правило. Адрес события соответствует последней из них.'));\n"
+    "      if (active.start && active.start.crypto_compact) body.append(el('p','dim','Компактный режим · один пример на правило в блоке QEMU.'));\n"
+    "    }\n"
     "    if (tab === 'regs') {\n"
     "      for (const [name, title] of [['regs','Регистры'],['values','Выражения'],['saved','Сохранено']]) {\n"
     "        if (!h[name]) continue;\n"
@@ -6062,7 +6772,7 @@ static const char *const report_template[] = {
     "    }\n"
     "  }\n"
     "  function table(body, head, rows, mod) {\n"
-    "    const box = el('div','box'), t = el('table'), tr = el('tr');\n"
+    "    const box = el('div','box'), t = el('table'), tr = el('tr');\n",
     "    for (const cell of head) tr.append(el('th','',cell));\n"
     "    t.append(tr);\n"
     "    for (const row of rows) {\n"
@@ -6264,7 +6974,7 @@ static const char *const report_template[] = {
     "  $('back').onclick = () => { page--; list(); };\n"
     "  $('forward').onclick = () => { page++; list(); };\n"
     "  $('clear').onclick = () => clear();\n"
-    "  for (const id of ['query','module','thread','kind']) $(id).oninput = () => filter(selected);\n"
+    "  for (const id of ['query','module','thread','kind','algorithm','confidence']) $(id).oninput = () => filter(selected);\n"
     "  window.addEventListener('keydown', e => {\n",
     "    if (e.altKey || e.ctrlKey || e.metaKey || /INPUT|SELECT|BUTTON/.test(e.target.tagName)) return;\n"
     "    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {\n"

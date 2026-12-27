@@ -53,6 +53,8 @@ def build(src, zstd, coverage):
             src, "-o", "libanchor.so", *flags, "-lm")
         run("gcc", *common, "-DANCHOR_CHECK", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
             src, "-o", "anchor-check", *flags, "-lm")
+        run("gcc", *common, FIXTURES.parent / "matcher.c", "-o", "matcher", *flags, "-lm")
+        run("./matcher")
     else:
         run(os.getenv("CC", "cc"), *common, "-O2", "-fPIC", "-shared", src, "-o", "libanchor.so", *flags, "-lm")
 
@@ -64,12 +66,13 @@ def print_coverage(src):
         run("gcov", "--json-format", graph)
         with gzip.open(graph.with_suffix(".gcov.json.gz")) as archive:
             for file in json.load(archive)["files"]:
-                if Path(file["file"]).resolve() != src:
+                path = Path(file["file"]).resolve()
+                if path not in (src, src.with_name("crypto_match.h")):
                     continue
                 for item in file["functions"]:
                     functions[item["name"]] += item["execution_count"]
                 for item in file["lines"]:
-                    lines[item["line_number"]] += item["count"]
+                    lines[(path.name, item["line_number"])] += item["count"]
     if not functions or not lines:
         raise RuntimeError("Missing gcov data for anchor.c")
     for title, counts in [("functions", functions), ("executable lines", lines)]:
@@ -89,7 +92,7 @@ def assemble(name, bits, rom=False, define=None):
     defs = ["--defsym", "LONG_MODE=1"] if bits == 64 and rom else []
     if define:
         defs += ["--defsym", define + "=1"]
-    if bits == 64 and name in ("frames", "watch"):
+    if bits == 64 and name in ("frames", "watch", "crypto"):
         defs += ["--defsym", "WIDE=1"]
     run("as", f"--{bits}", *defs, "-o", f"{name}.o", FIXTURES / f"{name}.s")
     fmt = "elf_x86_64" if bits == 64 else "elf_i386"
@@ -885,6 +888,174 @@ def write_failure_tests():
     print("OK  short writes, retry cleanup, independent report/log failures and failed startup cleanup")
 
 
+def crypto_tests(checker):
+    """Match only dispatched, related instruction fragments. No guest data."""
+    expected = [
+        ("chacha_end", "CHACHA.QR32", "strong"), ("partial_end", "CHACHA.QR32.PART", "partial"),
+        ("blake_end", "BLAKE.G32", "strong"), ("salsa_end", "SALSA.QR32", "strong"),
+        ("sha_end", "SHA2.32.BIG0", "strong"), ("aes", "X86.AESENC", "exact"),
+        ("aes_last", "X86.AESENCLAST", "exact"), ("sha1", "X86.SHA1MSG1", "exact"),
+        ("sha256", "X86.SHA256RNDS2", "exact"), ("clmul", "X86.PCLMULQDQ", "hint"),
+        ("simd_end", "CHACHA.QR32", "strong")
+    ]
+    for bits, target in [(32, "i386"), (64, "x86_64")]:
+        marker = assemble("crypto", bits)
+        labels = {s.split()[-1]: hex(int(s.split()[0], 16))
+                  for s in run("nm", "crypto").splitlines() if len(s.split()) == 3}
+        run("objcopy", "-O", "binary", "-j", ".text", "crypto", "code.bin")
+        raw, start = Path("code.bin").read_bytes(), int(labels["_start"], 16)
+
+        def profile(opts):
+            arg = f"./libanchor.so,out={LOG},peb_walk=0,{opts}"
+            run("qemu-" + target, "-cpu", "max", "-plugin", arg, "./crypto")
+            return read_log()
+
+        for mode in ("", ",crypto=0"):
+            rows = profile(f"va={marker},once=0,regs=0,report=no-crypto.html{mode}")
+            assert len(rows) == 9 and all("crypto" not in row and "insn_hex" not in row for row in rows)
+            assert "crypto_matches" not in rows[-1] and report_records("no-crypto.html") == rows
+        ini = Path("scan.ini")
+        ini.write_text("[global]\ncrypto=1\ncrypto_min=hint\nreport=signals.html\n")
+        if checker:
+            assert "crypto=1 crypto_min=hint crypto_limit=4096 crypto_compact=0" in run(checker, ini)
+            assert not Path("signals.html").exists()
+        rows = profile("config=scan.ini")
+        shutil.copyfile(LOG, "signals.jsonl")
+        assert rows[0]["crypto"] and rows[-1]["anchors"] == []
+        assert rows[-1]["crypto_matches"] == len(expected) and not rows[-1]["crypto_limit_reached"]
+        assert rows[-1]["crypto_site_overflow"] == 0 and report_records("signals.html") == rows
+        hits = rows[1:-1]
+        assert [x["match"] for x in hits] == list(range(1, len(expected)+1))
+        assert [(h["rip"], h["crypto"]["rule_id"], h["crypto"]["confidence"]) for h in hits] == [
+            (labels[label], rule, level) for label, rule, level in expected]
+        for h in hits:
+            assert h["event"] == "crypto_match" and "regs" not in h and "dump_path" not in h
+            c = h["crypto"]
+            assert c["algorithm"] and c["reason"] and c["evidence"]
+            pcs = [int(e["rip"], 16) for e in c["evidence"]]
+            assert pcs == sorted(set(pcs)) and pcs[-1] == int(h["rip"], 16)
+            for op, pc in zip(c["evidence"], pcs):
+                code = bytes.fromhex(op["bytes"])
+                assert op["disas"] and 1 <= len(code) <= 15 and raw[pc-start:pc-start+len(code)] == code
+        assert hits[0]["crypto"]["algorithm"] == "ChaCha20"
+        assert len(hits[0]["crypto"]["evidence"]) == 12
+        assert "16 → 12 → 8 → 7" in hits[0]["crypto"]["reason"]
+        assert [op["rol"] for op in hits[0]["crypto"]["evidence"] if "rol" in op] == [16, 12, 8, 7]
+        assert "1–2" in hits[1]["crypto"]["reason"]
+        assert [op["rol"] for op in hits[-1]["crypto"]["evidence"] if "rol" in op] == [16, 12, 8, 7]
+        assert len(hits[-1]["crypto"]["evidence"]) > 12
+        assert all(int(x["rip"], 16) < int(labels["negative"], 16) for x in hits)
+        # Repeated loops, overlapping TB translations and a simultaneous
+        # anchor keep their independent numbering.
+        mixed = profile(f"crypto=1,crypto_min=hint,va={marker},regs=0,once=0,report=mixed.html")
+        assert sum(r["event"] == "anchor_hit" for r in mixed) == 7
+        assert mixed[-1]["crypto_matches"] == len(expected) and mixed[-1]["anchors"][0]["hits"] == 7
+        assert next(r for r in mixed if r["event"] == "anchor_hit")["insn_hex"] == hits[0]["crypto"]["evidence"][0]["bytes"]
+        assert report_records("mixed.html") == mixed
+        for minimum, levels in [("strong", ("strong", "exact")), ("exact", ("exact",)),
+                                ("partial", ("strong", "partial", "exact"))]:
+            rows = profile(f"crypto=1,crypto_min={minimum}")
+            assert [r["crypto"]["rule_id"] for r in rows[1:-1]] == [x[1] for x in expected if x[2] in levels]
+        limited = profile("crypto=1,crypto_limit=2,report=limited.html")
+        assert limited[-1]["crypto_limit_reached"] and limited[-1]["crypto_matches"] == 2
+        assert [r["rip"] for r in limited[1:-1]] == [labels[x[0]] for x in expected[:2]]
+        # The matching block is translated, but the last operation is never dispatched.
+        run("qemu-" + target, "-cpu", "max", "-plugin",
+            f"./libanchor.so,crypto=1,va={marker},exit=1,out={LOG},report=before.html", "./crypto")
+        assert [r["event"] for r in report_records("before.html")] == ["plugin_start", "anchor_hit"]
+        # A live anchor inside a dense block must see the exact prefix,
+        # including the profile event at its own instruction.
+        run("qemu-" + target, "-cpu", "max", "-plugin",
+            f"./libanchor.so,crypto=1,peb_walk=0,crypto_min=exact,va={labels['aes_last']},"
+            f"exit=1,out={LOG},report=prefix.html", "./crypto")
+        prefix = report_records("prefix.html")
+        assert [r["event"] for r in prefix] == ["plugin_start", "crypto_match", "crypto_match", "anchor_hit"]
+        assert [r["rip"] for r in prefix[1:3]] == [labels["aes"], labels["aes_last"]]
+        if bits == 32:
+            Path("signals.html").unlink()
+
+    for option in ("crypto=invalid", "crypto_limit=0", "crypto_limit=65537", "crypto_min=maybe",
+                   "crypto_module=", "crypto_process=", "peb_walk=0,crypto_process=demo.exe"):
+        rejected(f"crypto=1,{option}")
+        if checker:
+            run(checker, "crypto=1", *option.split(","), expected=1)
+    rejected("crypto=0")
+    run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-pthread", "-no-pie",
+        FIXTURES / "crypto-workers.c", "-o", "crypto-workers")
+    for mode, expected_count in [("", 4), (",crypto_compact=1", 2), (",crypto_limit=1", 1)]:
+        arg = f"./libanchor.so,out={LOG},crypto=1,peb_walk=0,crypto_min=exact{mode}"
+        run("qemu-x86_64", "-cpu", "max", "-plugin", arg, "./crypto-workers")
+        records = read_log()
+        exits = [r for r in records if r["event"] == "plugin_exit"]
+        assert len(exits) == 2 and len({x["host_pid"] for x in exits}) == 2
+        for end in exits:
+            events = [r for r in records if r["event"] == "crypto_match" and r["host_pid"] == end["host_pid"]]
+            assert end["crypto_matches"] == len(events) == expected_count, (mode, end, events)
+            assert len({x["rip"] for x in events}) == expected_count
+            assert sorted(x["match"] for x in events) == list(range(1, expected_count+1))
+    run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-no-pie",
+        FIXTURES / "crypto-interrupt.c", "-o", "crypto-interrupt")
+    for args, count in [((), 2), (("resume",), 4)]:
+        for mode in ("crypto_compact=0", "crypto_compact=1", "peb_walk=1"):
+            arg = f"./libanchor.so,out={LOG},crypto=1,peb_walk=0,crypto_min=exact,{mode}"
+            run("qemu-x86_64", "-cpu", "max", "-plugin", arg, "./crypto-interrupt", *args)
+            rows = read_log()
+            wanted = ["X86.AESENC", "X86.AESENCLAST", "X86.AESDEC", "X86.AESDECLAST"]
+            assert [r["crypto"]["rule_id"] for r in rows[1:-1]] == wanted[:count], (mode, rows)
+            assert rows[-1]["crypto_matches"] == count
+    first = int(assemble("crypto-many", 64), 16)
+    for limit in (37, 5000):
+        arg = f"./libanchor.so,out={LOG},crypto=1,peb_walk=0,crypto_limit={limit}"
+        run("qemu-x86_64", "-cpu", "max", "-plugin", arg, "./crypto-many")
+        rows = read_log()
+        count = min(limit, 4352)
+        assert [int(r["rip"], 16) for r in rows[1:-1]] == [first + 5*i for i in range(count)]
+        assert rows[-1]["crypto_matches"] == count and rows[-1]["crypto_site_overflow"] == 0
+        assert rows[-1]["crypto_limit_reached"] == (limit == count)
+    Path("bad-crypto.ini").write_text("[anchor.one]\nva=0x40\ncrypto=1\n")
+    rejected("config=bad-crypto.ini")
+    print("OK  opt-in ISA and software profiles, independent addresses, bytes, thresholds, limits, early exit")
+
+
+def crypto_system_tests():
+    for bits, target in [(32, "system-i386"), (64, "system-x86_64")]:
+        assemble("context", bits, rom=True, define="CRYPTO_ROUND")
+        for filters, count in [("", 3), (",crypto_module=DEMO.dll,crypto_process=Host.exe", 2),
+                               (",crypto_process=other.exe", 0)]:
+            arg = f"./libanchor.so,guest_bits={bits},crypto=1,out={LOG},report=matched.html{filters}"
+            run(*system_command(target, arg), expected=1)
+            rows = read_log()
+            assert rows == report_records("matched.html")
+            for setting in filters.strip(",").split(",") if filters else ():
+                key, value = setting.split("=")
+                assert rows[0][key] == value.casefold()
+            assert rows[-1]["crypto_matches"] == len(rows[1:-1]) == count, rows
+            for hit in rows[1:-1]:
+                assert hit["crypto"]["rule_id"] == "CHACHA.QR32"
+                assert hit["process"] == "host.exe" and hit["pid"] == 1234
+                assert not filters or hit["module"] == "demo.dll"
+                assert hit["rva"] == "0x1019" and hit["cr3"] == "0x1000"
+        assemble("context", bits, rom=True, define="CRYPTO_SPACES")
+        arg = f"./libanchor.so,guest_bits={bits},crypto=1,out={LOG},peb_walk=0"
+        run(*system_command(target, arg), expected=1)
+        hits = read_log()[1:-1]
+        expected = [hex(0x51019 + 28*i) for i in range(4)]
+        assert [x["cr3"] for x in hits] == ["0x1000"]*4 + ["0x4000"]*4 + ["0x1000"], hits
+        assert [x["rip"] for x in hits] == expected*2 + [expected[-1]]
+        endings = [x["crypto"]["evidence"][-1] for x in hits]
+        assert endings[:4] == endings[4:8] and endings[-1]["bytes"] != endings[3]["bytes"]
+        assert all(op["rol"] == 7 for op in endings)
+        assemble("context", bits, rom=True, define="CRYPTO_RENAME")
+        for ttl in ("1s", "0"):
+            arg = (f"./libanchor.so,guest_bits={bits},crypto=1,out={LOG},peb_ttl={ttl},"
+                   "crypto_module=demo.dll,crypto_process=host.exe")
+            run(*system_command(target, arg), expected=1)
+            hits = read_log()[1:-1]
+            assert len(hits) == 4 and all(h["tid"] == 502 for h in hits), hits
+            assert all(h["module"] == "demo.dll" and h["process"] == "host.exe" for h in hits)
+    print("OK  32/64-bit profiles, ASLR, process/module filters, address space and code changes")
+
+
 def report_tests(zstd, checker, browser):
     # Multiple complete Base64 chunks followed by a padded fragment. The
     # payload must occupy exactly the configured budget in the HTML.
@@ -1657,6 +1828,7 @@ def main():
                 pattern_tests()
                 patch_tests()
                 link_tests()
+                crypto_tests(checker)
                 report_tests(zstd, checker, args.browser)
                 write_failure_tests()
                 example_tests()
@@ -1667,6 +1839,7 @@ def main():
             if not (args.user_only or args.bench_only):
                 system_tests()
                 loader_change_tests()
+                crypto_system_tests()
             if args.large:
                 large_test()
             if args.bench or args.bench_only:

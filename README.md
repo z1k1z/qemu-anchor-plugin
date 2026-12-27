@@ -13,9 +13,14 @@ TCG-плагин для QEMU. Ставишь якорь на нужную инс
 [`expect=4883EC28??8B05`](docs/usage.md#проверка-байтов-по-известному-адресу).
 Плагин сверит байты в памяти гостя при исполнении.
 
+Если адрес неизвестен, можно включить [поиск криптографических инструкций](#поиск-криптографических-инструкций).
+В отчете будут предполагаемый алгоритм, правило и конкретные инструкции,
+по которым оно сработало. По умолчанию поиск выключен.
+
 ## Сборка
 
-Весь плагин в [anchor.c](anchor.c). Для сборки под Linux нужны GCC или Clang, CMake,
+Основной код в [anchor.c](anchor.c), правила распознавания в [crypto_match.h](crypto_match.h).
+Для сборки под Linux нужны GCC или Clang, CMake,
 pkg-config, GLib и `qemu-plugin.h` от совместимой сборки QEMU (API 7).
 
 ```bash
@@ -25,8 +30,9 @@ cmake --build build
 
 Получится `build/libanchor.so`. Рядом будет `build/anchor-check`, им можно
 проверить ini до запуска QEMU. CMake автоматически включает поддержку
-libzstd и libcrypto, если они установлены. Плагин загружает libcrypto
-только для SHA-256 больших снимков. [Собрать одной командой без CMake](docs/usage.md#сборка-вручную) тоже можно.
+libzstd, libcrypto и Capstone, если они установлены. libcrypto нужна только
+для ускорения SHA-256 больших снимков. Capstone ускоряет разбор инструкций
+в QEMU user. [Собрать одной командой без CMake](docs/usage.md#сборка-вручную) тоже можно.
 
 ## Пример
 
@@ -52,6 +58,39 @@ xxd "$(jq -r 'select(.event == "anchor_hit") | .dump_path' hits.jsonl)"
 ```text
 00000000: 5145 4d55 5f41 4e43 484f 525f 4445 4d4f  QEMU_ANCHOR_DEMO
 ```
+
+## Поиск криптографических инструкций
+
+Добавь `crypto=1` в секцию `[global]`. Можно запускать без якорей.
+В [готовом конфиге](examples/crypto.ini) уже заданы пути к отчету и JSONL.
+
+```ini
+[global]
+crypto=1
+out=build/crypto.jsonl
+report=build/crypto.html
+```
+
+Для проверки собери [короткий пример](tests/fixtures/crypto.s) и запусти его под QEMU.
+
+```bash
+as --64 --defsym WIDE=1 -o build/crypto.o tests/fixtures/crypto.s
+ld -m elf_x86_64 --build-id=none -o build/crypto build/crypto.o
+./build/anchor-check examples/crypto.ini
+qemu-x86_64 -cpu max -plugin './build/libanchor.so,config=examples/crypto.ini,peb_walk=0' ./build/crypto
+```
+
+Открой `build/crypto.html`. В первой записи `CHACHA.QR32` видны четыре
+связанных шага с поворотами на **16 → 12 → 8 → 7** бит. Вторая запись
+`CHACHA.QR32.PART` показывает только два шага. По такой цепочке можно
+узнать четверть раунда ChaCha. Сколько раундов выполняет программа,
+она не говорит.
+
+![Правило CHACHA.QR32 с адресами, байтами и выделенными поворотами](docs/crypto.png)
+
+Для длинных запусков попробуй `crypto_compact=1`. Если нужны только
+специализированные инструкции процессора, задай `crypto_min=exact`.
+[Все семейства, объяснение уровней, замеры точности и нагрузки](docs/crypto.md).
 
 ## Кто изменил буфер
 
