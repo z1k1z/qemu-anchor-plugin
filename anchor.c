@@ -713,7 +713,18 @@ static bool open_report(void)
     *report_remaining = report_bytes;
     report_fd = g_mkstemp_full(tmp, O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
     if (report_fd < 0) goto fail;
-    if (!write_report_header(report_fd)) goto fail;
+    if (!write_report_header(report_fd)) {
+        /* Preserve an independent JSONL capture when the HTML destination
+         * hits a quota, even if it happens during the initial template. */
+        if (log_fd < 0 || (errno != EFBIG && errno != ENOSPC && errno != EDQUOT)) goto fail;
+        fprintf(stderr, "[anchor] Cannot write report %s: %s. Continuing with JSONL.\n",
+                report_path, g_strerror(errno));
+        close(report_fd);
+        report_fd = -1;
+        unlink(tmp);
+        report_failed = true;
+        return true;
+    }
     if (!rename(tmp, report_path)) return true;
 fail:
     fprintf(stderr, "[anchor] Cannot open report %s: %s\n", report_path, g_strerror(errno));
@@ -3133,8 +3144,8 @@ static void process_dump(WriteJob *job, bool force_sync)
                            payload, written);
     json_string(json, "dump_path", job->filepath);
     g_autofree char *basename = g_path_get_basename(job->filepath);
-    if (report_fd >= 0) {
-        bool embedded = embed_dump(basename, c->data, spans, payload);
+    if (report_path) {
+        bool embedded = report_fd >= 0 && embed_dump(basename, c->data, spans, payload);
         g_string_append_printf(json, ",\"report_embedded\":%s", embedded ? "true" : "false");
     }
     if (stream->seen) {
@@ -6298,6 +6309,13 @@ done:
 #error "Use CMake to build with a compiler that lacks #embed"
 #endif
     };
+#ifdef ANCHOR_VIEWER_ZSTD_SIZE
+    g_autofree uint8_t *html = g_malloc(ANCHOR_VIEWER_ZSTD_SIZE);
+    size_t len = ZSTD_decompress(html, ANCHOR_VIEWER_ZSTD_SIZE, document, sizeof(document));
+    if (len != ANCHOR_VIEWER_ZSTD_SIZE) { errno = EIO; return false; }
+    return write_all(fd, html, len, &written);
+#else
     return write_all(fd, document, sizeof(document), &written);
+#endif
 #endif
 }

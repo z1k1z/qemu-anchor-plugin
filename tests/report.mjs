@@ -128,6 +128,48 @@ assert.equal(graph.nodes.length, 6);
 assert.equal(graph.edges.length, 7);
 assert.equal(graph.edges.reduce((n,e) => n+e.visits,0), 13);
 assert.equal(graph.nodes.find(v => v.symbol === 'merge').outgoing[0].visits, 3);
+// Count comparisons ignore host PID and use module-relative addresses. A
+// filtered, truncated or unrecorded map must not supply a spurious zero.
+const mapA = load('map.html'), mapB = load('map.html');
+for (const [i,r] of [mapA,mapB].entries()) {
+  for (const b of r.blocks) {
+    b.module = i ? 'Demo.DLL' : 'demo.dll';
+    b.rva = '0x'+(Number(b.pc)-0x401000).toString(16);
+    if (i) b.pc = '0x'+(Number(b.pc)+0x200000).toString(16);
+    b.host_pid = 200+i;
+  }
+  for (const e of r.edges) e.host_pid = 200+i;
+}
+mapB.blocks.find(b => b.symbol === 'merge').visits += 9;
+mapB.edges[0].visits += 11;
+const counts = mapMatrix([mapA,mapB,run],false);
+assert.deepEqual(counts.recorded,[true,true,false]);
+assert.equal(counts.rows.length,6);
+assert.equal(counts.rows.filter(r => r.different).length,1);
+assert.equal(counts.rows[0].spread,9);
+assert.equal(counts.rows[0].items[1].symbol,'merge');
+const duplicate = {...mapA.blocks[0],host_pid:999,visits:50};
+const aggregate = mapMatrix([{...mapA,blocks:[mapA.blocks[0],duplicate]}],false).rows[0].items[0];
+assert.equal(aggregate.visits,50+mapA.blocks[0].visits);
+assert.equal(aggregate[peakRecord],duplicate);
+const arcs = mapMatrix([mapA,mapB],true);
+assert.equal(arcs.rows.length,7);
+assert.equal(arcs.rows[0].spread,11);
+mapB.edges.shift();
+mapB.exits[0].map_edges_missed = 1;
+const partial = mapMatrix([mapA,mapB],true);
+assert.deepEqual(partial.incomplete,[false,true]);
+assert.ok(partial.rows.every(r => !r.different));
+const restricted = load('map.html');
+restricted.start.map_from = '0x401007';
+restricted.blocks = restricted.blocks.filter(b => b.pc !== '0x401000');
+const scoped = mapMatrix([load('map.html'),restricted],false);
+assert.ok(scoped.unknown(scoped.rows.find(r => r.first.pc === '0x401000'),1));
+assert.ok(scoped.rows.every(r => !r.different));
+const emptyMap = load('map.html');
+emptyMap.blocks = [];
+const zeroes = mapMatrix([load('map.html'),emptyMap],false);
+assert.ok(zeroes.rows.every(r => r.different && !zeroes.unknown(r,1)));
 const windowGraph = executionGraph(run);
 assert.equal(windowGraph.source,'history');
 assert.ok(windowGraph.nodes.length > 0);

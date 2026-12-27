@@ -293,6 +293,14 @@ try {
   await choose('mapSearch','odd_tag');
   await check('document.querySelectorAll("[data-block]").length === 1');
   await click('[data-view="compare"]');
+  await choose('compareMode','blocks','change');
+  await check('document.querySelectorAll(".matrix tbody tr").length === 6');
+  await check('document.querySelector(".matrix").innerText.includes("Не записано")');
+  await choose('compareMode','edges','change');
+  await check('document.querySelectorAll(".matrix tbody tr").length === 7');
+  await click('.matrix tbody .link');
+  await check('!!document.querySelector("#network .vertex.selected")');
+  await click('[data-view="compare"]');
   await click('.matrix th:nth-child(3) button.icon');
   await check('document.getElementById("activeRun").options.length === 2');
 

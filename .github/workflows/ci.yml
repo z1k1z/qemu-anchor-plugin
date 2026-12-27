@@ -81,6 +81,9 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error -R '^anchor-config'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^anchor-user$'
           ctest --test-dir build --output-on-failure --no-tests=error -R '^anchor-system$'
+      - name: Check comparison on two full-size maps
+        if: matrix.compiler == 'gcc'
+        run: node --expose-gc tests/viewer_bench.mjs 65536
       - name: Measure coverage and check a 512 MiB snapshot
         if: matrix.compiler == 'gcc'
         run: python3 tests/check.py --coverage --with-zstd --large

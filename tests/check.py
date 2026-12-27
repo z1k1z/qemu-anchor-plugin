@@ -881,6 +881,23 @@ def write_failure_tests():
             assert "Cannot write report" in p.stderr and not h["report_embedded"]
             assert len(payload(h)) == size  # output and JSONL survive a report I/O error
 
+    # Force a short write within the HTML header. Preserve both the old
+    # report and the independent capture, without publishing a partial file.
+    report_cutoff = 32 << 10
+    extra = ",report=header.html"
+    Path("header.html").write_bytes(b"old")
+    for primary in (f",out={LOG}", ""):
+        arg = f"./libanchor.so{primary},{MARK},dumpdir=header,dumpva=rdi,dumplen=16,regs=0{extra}"
+        p = sp.run(["qemu-x86_64", "-plugin", arg, "./loop"], text=True, capture_output=True,
+                   preexec_fn=limit_file_size, timeout=10)
+        assert Path("header.html").read_bytes() == b"old"
+        if primary:
+            assert p.returncode == 0 and "Cannot write report" in p.stderr, p.stderr
+            _, hit, summary = read_log()
+            assert not hit["report_embedded"] and len(payload(hit)) == 16
+        else:
+            assert p.returncode != 0 and "Cannot open report" in p.stderr
+
     Path("regular").write_bytes(b"untouched")
     for option in ("out=", "dumpdir=", "out=.", "out=regular/log", "dumpdir=regular/dumps",
                    "report=regular/report", "report=" + "a" * 300):

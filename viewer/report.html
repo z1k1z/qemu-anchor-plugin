@@ -727,6 +727,81 @@ function compareMatrix(runs) {
   for (const row of rows) if (row.items.filter(Boolean).length < runs.length) row.different = true;
   return rows;
 }
+// Compare recorded counts only. Missing collection is distinct from a
+// recorded run with no visit. An address inside a named image is an RVA.
+const peakRecord = Symbol('peak');
+function mapMatrix(runs, transitions) {
+  const index = new Map(), places = new Map(), recorded = [], incomplete = [], ranges = [];
+  // Intern module-relative locations once per block. Most edge keys then
+  // fit exactly in a JS number without allocating a pair of address strings.
+  const pairKey = (a,b) => a < 2**26 && b < 2**26 ? a * 2**26 + b : a+'/'+b;
+  const address = b => b.module && validAddress(b.rva) ?
+    b.module.toLowerCase()+'+'+b.rva.toLowerCase() : (b.cr3 && b.cr3 !== '0x0' ? b.cr3+'/' : '')+b.pc;
+  for (const [i,run] of runs.entries()) {
+    const edges = run.edges, blocks = run.blocks;
+    const complete = run.exits.length && !run.bad && !run.exits.some(x =>
+      x.map_missed || (transitions && x.map_edges_missed));
+    recorded[i] = !!(transitions ? (edges.length || run.start?.map_edges) : (blocks.length || run.start?.exec_map));
+    incomplete[i] = recorded[i] && !complete;
+    const {map_from:lo,map_to:hi} = run.start || {};
+    if (validAddress(lo) && validAddress(hi) && (BigInt(lo) || BigInt(hi) < 0xffffffffffffffffn))
+      ranges[i] = [BigInt(lo),BigInt(hi)];
+    if (!recorded[i]) continue;
+    const owner = blocks[0]?.host_pid;
+    const id = (h,n) => h.host_pid === owner ? n : (h.host_pid || 0)+'/'+n;
+    const byId = transitions ? new Map() : null;
+    if (transitions) for (const b of blocks) {
+      const addr = address(b);
+      if (!places.has(addr)) places.set(addr,places.size);
+      byId.set(id(b,b.id),{block:b,place:places.get(addr)});
+    }
+    for (const h of transitions ? edges : blocks) {
+      let from = h, to = null, key;
+      if (transitions) {
+        const a = byId.get(id(h,h.src)), b = byId.get(id(h,h.dst));
+        if (!a || !b || a.block.cr3 !== b.block.cr3) { incomplete[i] = true; continue; }
+        from = a.block; to = b.block;
+        key = pairKey(a.place,b.place);
+      } else key = address(from);
+      let row = index.get(key);
+      if (!row) {
+        row = {first:from,to,items:new Array(runs.length),different:false,spread:0};
+        index.set(key,row);
+      }
+      // A single observation can be referenced directly. Only allocate a
+      // separate total for multiple mappings of the same relative location.
+      const prior = row.items[i];
+      if (!prior) row.items[i] = h;
+      else {
+        const peak = prior[peakRecord] || prior;
+        row.items[i] = {visits:prior.visits+h.visits,[peakRecord]:h.visits > peak.visits ? h : peak};
+      }
+    }
+  }
+  const rows = [...index.values()];
+  // A missing entry cannot be assigned zero if it lies outside the sampled
+  // range. ASLR may move an unobserved image anywhere in a narrowed run.
+  function unknown(row,i) {
+    if (row.items[i]) return false;
+    if (incomplete[i]) return true;
+    const bounds = ranges[i];
+    if (!bounds) return false;
+    const outside = b => !!(b.module && b.rva) || BigInt(b.pc) < bounds[0] || BigInt(b.pc) > bounds[1];
+    return outside(row.first) || !!(row.to && outside(row.to));
+  }
+  for (const row of rows) {
+    let lo = Infinity, hi = 0;
+    for (let i=0; i<runs.length; i++) {
+      if (!recorded[i] || unknown(row,i)) continue;
+      const count = row.items[i]?.visits || 0;
+      lo = Math.min(lo,count); hi = Math.max(hi,count);
+    }
+    row.spread = hi-lo;
+    row.different = row.spread !== 0;
+  }
+  rows.sort((a,b) => b.spread-a.spread || addressOrder(a.first.pc,b.first.pc));
+  return {rows,recorded,incomplete,unknown,ranged:ranges.some(Boolean)};
+}
 function executionGraph(run) {
   const nodes = new Map(), edges = new Map();
   const add = (key,h,count) => {
@@ -917,7 +992,8 @@ document.addEventListener('DOMContentLoaded', () => {
     b.onclick = fn;
     return b;
   };
-  const fmt = n => Number(n).toLocaleString('ru-RU');
+  const integer = new Intl.NumberFormat('ru-RU');
+  const fmt = n => integer.format(n);
   const label = h => anchorName(h) + ' · ' + (isFinding(h) ? h.match : h.hit);
   const type = h => isFinding(h) ? 'Криптография' : h.access === 'write' ? 'Запись' : h.access ? 'Чтение' : 'Якорь';
   const hasError = h => h.watch_error || h.link_error || dumpList(h).some(([, d]) => d.dump_error);
@@ -1009,9 +1085,9 @@ document.addEventListener('DOMContentLoaded', () => {
     $('navGroups').textContent = fmt(active.findings.length);
     $('timeline').hidden = !active.rows.length || view !== 'events';
   }
-  function setPair(a,b,preferred) {
+  function setPair(a,b,preferred,mapKey = null) {
     active = a; second = b !== a ? b : null;
-    mapSelection = null; manualReference = null; focusOffset = null;
+    mapSelection = mapKey; manualReference = null; focusOffset = null;
     load(preferred); showView(view);
   }
   function saveMarks() {
@@ -1374,7 +1450,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const b = button(title, () => { tab = id; draw(); });
       b.dataset.tab = id; b.setAttribute('role','tab'); $('tabs').append(b);
     }
-    draw();
+    if (view === 'events') draw();
   }
   function draw() {
     const body = $('content'), h = selected, token = ++rendering;
@@ -1752,28 +1828,51 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     query.oninput = updateTree; updateTree();
   }
+  let compareMode = '';
   function renderCompare() {
-    const title = heading('Сравнение запусков','Строка объединяет события с одним адресом и порядковым номером. Для модулей используется RVA. Выбери ячейку, чтобы перейти к событию.');
+    const title = heading('Сравнение запусков','');
+    const intro = title.nextElementSibling;
     title.append(button('Добавить запуски',() => $('compareFile').click(),'push'));
     if (runs.length < 2) {
       empty('Добавь ещё один или несколько файлов HTML или JSONL. Данные останутся в этом браузере.');
       return;
     }
-    const order = [active,...runs.filter(r => r !== active)], rows = compareMatrix(order);
+    const order = [active,...runs.filter(r => r !== active)];
+    const mode = el('select'); mode.id = 'compareMode'; mode.setAttribute('aria-label','Что сравнить');
+    if (order.some(r => r.rows.length)) mode.add(new Option('События','events'));
+    if (order.some(r => r.blocks.length || r.start?.exec_map)) mode.add(new Option('Входы в блоки','blocks'));
+    if (order.some(r => r.edges.length || r.start?.map_edges)) mode.add(new Option('Переходы','edges'));
+    if (!mode.length) { empty('Нет записанных событий или блоков.'); return; }
+    if ([...mode.options].some(o => o.value === compareMode)) mode.value = compareMode;
+    else if (!active.rows.length && active.blocks.length) mode.value = 'blocks';
+    let rows, maps;
     const tools = el('div','row'), diffs = button('Только отличия',() => { changed = !changed; drawMatrix(); },'small');
     let changed = false;
     const search = el('input'); search.type = 'search'; search.placeholder = 'Место или правило…';
     search.setAttribute('aria-label','Поиск по сравнению'); search.oninput = drawMatrix;
     const total = el('span','push dim mono');
-    tools.append(search,diffs,total);
+    tools.append(mode,search,diffs,total);
     const dest = el('div','matrix');
     $('workspace').append(tools,dest);
+    function loadMatrix() {
+      maps = mode.value === 'events' ? null : mapMatrix(order,mode.value === 'edges');
+      rows = maps ? maps.rows : compareMatrix(order);
+      intro.textContent = maps ?
+        'Число входов или переходов и разница с первым столбцом. Совпадающие модуль и RVA суммируются. Без модуля учитываются адрес и CR3. Нажми число, чтобы открыть карту.' :
+        'Строка объединяет события с одним адресом и порядковым номером. Для модулей используется RVA. Выбери ячейку, чтобы перейти к событию.';
+      if (maps && (maps.incomplete.some(Boolean) || maps.ranged))
+        intro.textContent += ' Есть неполные карты или ограничения диапазона. Неизвестные значения помечены знаком «?».';
+      search.placeholder = maps ? 'Адрес, модуль, функция…' : 'Место или правило…';
+      drawMatrix();
+    }
+    mode.onchange = () => { compareMode = mode.value; search.value = ''; loadMatrix(); };
     function drawMatrix() {
       const q = search.value.toLowerCase();
       diffs.setAttribute('aria-pressed',String(changed)); dest.replaceChildren();
       const visible = rows.filter(r => (!changed || r.different) && (!q ||
-        [pc(r.first),anchorName(r.first),r.first.crypto?.rule_id].join(' ').toLowerCase().includes(q)));
-      total.textContent = fmt(visible.length)+' строк  ·  различий '+fmt(visible.filter(r => r.different).length);
+        (maps ? [pc(r.first),r.first.symbol,r.first.pc,r.first.cr3,r.to && pc(r.to),r.to?.pc,r.to?.symbol] :
+          [pc(r.first),anchorName(r.first),r.first.crypto?.rule_id]).join(' ').toLowerCase().includes(q)));
+      total.textContent = 'Строк '+fmt(visible.length)+'  ·  различий '+fmt(visible.filter(r => r.different).length);
       const heads = order.map((run,i) => {
         const head = el('div','row');
         const b = button(fullTitle(run),() => setPair(run,active),'link'); b.disabled = !i;
@@ -1787,6 +1886,28 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       pagedTable(dest,['Место',...heads],visible,row => {
         const name = el('div');
+        if (maps) {
+          const where = b => b.symbol ? b.symbol+' · '+pc(b) :
+            b.module || !b.cr3 || b.cr3 === '0x0' ? pc(b) : pc(b)+' / '+b.cr3;
+          name.append(el('div','',where(row.first)));
+          if (row.to) name.append(el('small','mono dim','→ '+where(row.to)));
+          return [name,...order.map((run,i) => {
+            const cell = row.items[i];
+            if (!maps.recorded[i]) return el('span','dim','Не записано');
+            if (maps.unknown(row,i)) return el('span','dim','?');
+            const diff = (cell?.visits || 0) - (row.items[0]?.visits || 0);
+            const delta = i && maps.recorded[0] && !maps.unknown(row,0) && !maps.incomplete[0] && !maps.incomplete[i] && diff ?
+              '  ('+(diff > 0 ? '+' : '−')+fmt(Math.abs(diff))+')' : '';
+            if (!cell) return el('span','dim','0'+delta);
+            const point = cell[peakRecord] || cell;
+            const key = (point.host_pid || 0)+'/'+(mode.value === 'edges' ? point.src : point.id);
+            const b = button((cell[peakRecord] ? 'Σ ' : '')+fmt(cell.visits)+delta,() => {
+              view = 'map'; setPair(run,i ? active : order[1],null,key);
+            },'link '+(delta ? (diff > 0 ? 'mint' : 'warn') : 'blue'));
+            b.title = cell[peakRecord] ? 'Сумма по нескольким адресным пространствам. Открыть самый частый блок' : 'Открыть блок на карте';
+            return b;
+          })];
+        }
         name.append(el('div','',anchorName(row.first)+' · '+(row.occurrence+1)),el('small','mono dim',pc(row.first)));
         return [name,...order.map((run,i) => {
           const cell = row.items[i];
@@ -1799,7 +1920,7 @@ document.addEventListener('DOMContentLoaded', () => {
         })];
       });
     }
-    drawMatrix();
+    loadMatrix();
   }
   function renderProfile() {
     heading('Профиль запуска','Замеры включают вложенные вызовы. Время разных потоков может пересекаться. RSS относится ко всему процессу QEMU.');
@@ -1858,7 +1979,7 @@ document.addEventListener('DOMContentLoaded', () => {
         'Добавь exec_map=1 в [global]. Для графа переходов дополнительно включи map_edges=1.');
       return;
     }
-    title.append(el('span','mono dim push',fmt(nodes.length)+' блоков  ·  '+fmt(total)+' входов  ·  '+fmt(edges.length)+' связей'));
+    title.append(el('span','mono dim push','Блоков '+fmt(nodes.length)+'  ·  входов '+fmt(total)+'  ·  связей '+fmt(edges.length)));
     const controls = el('div','row mapControls'), mod = el('select'), query = el('input'), summary = el('span','push mono dim');
     mod.setAttribute('aria-label','Модуль на карте'); mod.id = 'mapModule';
     mod.add(new Option('Все модули',''));
@@ -1878,7 +1999,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const panels = el('div','mapGrid'), left = el('div','mapList'), right = el('div','connections');
     panels.append(left,right);
     $('workspace').append(controls,heatBox,panels);
-    let shown, ordered, cells, position, current = nodes.includes(mapSelection) ? mapSelection : nodes[0];
+    let shown, ordered, cells, position;
+    let current = nodes.find(n => n === mapSelection || n.key === mapSelection) || nodes[0];
     let vertical;
     const short = n => n.symbol || (n.module && n.rva ? n.module+'+'+n.rva : n.pc);
     const describe = n => [n.pc,n.module && n.rva ? pc(n) : '',n.symbol,'×'+fmt(n.visits)].filter(Boolean).join('   ·   ');
@@ -2090,7 +2212,7 @@ document.addEventListener('DOMContentLoaded', () => {
         mode.value === 'sequence' ? [] : [runs[Number(mode.value)]];
       stopped = false; running = true; mode.disabled = full.disabled = true;
       output.replaceChildren(); search.textContent = 'Остановить';
-      const report = r => { status.textContent = fmt(r.compared)+' пар  ·  '+fmt(r.count)+' диапазонов  ·  '+fmt(r.bytes)+' Б проверено'; };
+      const report = r => { status.textContent = 'Пар '+fmt(r.compared)+'  ·  диапазонов '+fmt(r.count)+'  ·  проверено '+fmt(r.bytes)+' Б'; };
       try {
         const result = await scanChanges(memoryPairs(run,rows,others),{
           cancelled:() => stopped || token !== pageToken,progress:report,budget:full.checked ? Infinity : 256*1024*1024
@@ -2147,7 +2269,10 @@ document.addEventListener('DOMContentLoaded', () => {
     $('timeline').hidden = name !== 'events' || !active.rows.length;
     $('compare').hidden = !second || name !== 'events';
     $('workspace').replaceChildren(); $('workspace').scrollTop = 0;
-    if (name === 'events') drawTime();
+    if (name === 'events') {
+      drawTime();
+      if (selected && !$('content').childElementCount) draw();
+    }
     else ({groups:renderGroups,map:renderMap,compare:renderCompare,changes:renderChanges,profile:renderProfile})[name]();
   }
   for (const b of $('views').children) b.onclick = () => showView(b.dataset.view);
