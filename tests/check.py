@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import resource
 import select
 import shlex
@@ -67,7 +68,8 @@ def print_coverage(src):
         with gzip.open(graph.with_suffix(".gcov.json.gz")) as archive:
             for file in json.load(archive)["files"]:
                 path = Path(file["file"]).resolve()
-                if path not in (src, src.with_name("crypto_match.h")):
+                if path not in (src, *(src.with_name(header) for header in
+                                      ("crypto_match.h", "profile.h", "exec_map.h", "context_filter.h"))):
                     continue
                 for item in file["functions"]:
                     functions[item["name"]] += item["execution_count"]
@@ -92,7 +94,7 @@ def assemble(name, bits, rom=False, define=None):
     defs = ["--defsym", "LONG_MODE=1"] if bits == 64 and rom else []
     if define:
         defs += ["--defsym", define + "=1"]
-    if bits == 64 and name in ("frames", "watch", "crypto"):
+    if bits == 64 and name in ("frames", "watch", "crypto", "map"):
         defs += ["--defsym", "WIDE=1"]
     run("as", f"--{bits}", *defs, "-o", f"{name}.o", FIXTURES / f"{name}.s")
     fmt = "elf_x86_64" if bits == 64 else "elf_i386"
@@ -854,9 +856,15 @@ def report_engine(path, suite):
 def write_failure_tests():
     # Bound only the test QEMU process. This creates a real short write
     # without filling the filesystem or changing system-wide settings.
+    # The viewer can grow independently of the payload. Permit the shell and
+    # startup event, then force a short write partway through the 96 KiB dump.
+    run("qemu-x86_64", "-plugin", "./libanchor.so,va=1,report=probe.html", "./loop")
+    report_cutoff = max(128 << 10, Path("probe.html").stat().st_size + 8192)
+
     def limit_file_size():
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-        resource.setrlimit(resource.RLIMIT_FSIZE, (128 << 10, 128 << 10))
+        limit = report_cutoff if extra else 128 << 10
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
 
     for size, extra in [(262144, ""), (98304, ",report=limited.html")]:
         arg = (f"./libanchor.so,out={LOG},{MARK},dumpdir=limited,dumpva=rdi,dumplen={size},"
@@ -1017,6 +1025,102 @@ def crypto_tests(checker):
     print("OK  opt-in ISA and software profiles, independent addresses, bytes, thresholds, limits, early exit")
 
 
+def execution_map_tests(checker):
+    def collect(target, opts):
+        run("qemu-" + target, "-plugin", f"./libanchor.so,out={LOG},exec_map=1,{opts}", "./map")
+        events = read_log()
+        blocks = {r["id"]: r for r in events if r["event"] == "exec_block"}
+        edges = [r for r in events if r["event"] == "exec_edge"]
+        return blocks, edges, events[-1]
+
+    for bits, target in [(32, "i386"), (64, "x86_64")]:
+        marker = assemble("map", bits)
+        opts = f"guest_bits={bits},profiler=1"
+        for graph in (0, 1):
+            blocks, edges, stats = collect(target, opts+f",map_edges={graph},report=map.html")
+            assert read_log() == report_records("map.html")
+            assert {b["symbol"]: b["visits"] for b in blocks.values()} == {
+                "_start": 1, "test_marker": 4, "odd_tag": 2, "even_tag": 2, "merge": 4, "finish": 1}
+            assert stats["map_slots"] == 6 and stats["map_edges"] == 7*graph
+            assert not stats["map_missed"] and not stats["map_edges_missed"]
+            prof = stats["profile"]
+            assert prof["qemu_peak_rss_kib"] > 0 and prof["wall_us"] >= 0
+            assert prof["stages"]["translate"]["calls"] >= 6
+            callbacks = prof["stages"]["exec_map"]["calls"]
+            assert (0 < callbacks < 14) if graph else not callbacks
+            assert prof["stages"]["crypto_scan"]["calls"] == 0
+            pairs = {(blocks[e["src"]]["symbol"], blocks[e["dst"]]["symbol"]): e["visits"] for e in edges}
+            assert pairs == ({
+                ("_start", "test_marker"): 1, ("test_marker", "even_tag"): 2,
+                ("test_marker", "odd_tag"): 2, ("odd_tag", "merge"): 2, ("even_tag", "merge"): 2,
+                ("merge", "test_marker"): 3, ("merge", "finish"): 1} if graph else {})
+            blocks, edges, stats = collect(target, f"guest_bits={bits},map_limit=2,map_edges={graph}")
+            assert len(blocks) == 2 and stats["map_missed"] == 9
+            assert sum(b["visits"] for b in blocks.values()) == 5
+            assert "profile" not in stats
+        blocks, edges, stats = collect(target, opts+",map_edges=1,map_edge_limit=2")
+        assert len(edges) == 2 and stats["map_edges_missed"] == 13 - sum(r["visits"] for r in edges)
+        # Intervening untracked blocks must break the cursor. No false self-loop.
+        blocks, edges, stats = collect(target, opts+f",map_edges=1,map_from={marker},map_to={marker}")
+        assert not edges and len(blocks) == 1 and blocks[0]["visits"] == 4
+    for extra in ("map_edges=1", "map_from=32,map_to=1", "map_limit=0", "map_limit=65537",
+                  "map_edge_limit=262145", "crypto_filter_ttl=-1", "crypto_filter_ttl=2",
+                  "exec_map=maybe", "profiler=maybe", "map_modules=maybe"):
+        rejected("va=1,"+extra)
+        if checker:
+            run(checker, "va=1", *extra.split(","), expected=1)
+    if checker:
+        assert "exec_map=1" in run(checker, "exec_map=1", "map_edges=1", "profiler=1")
+    rows, _ = user(f"{MARK},report=lite.html,entropy=0,sha256=0,profiler=1,dumpva=rdi,dumplen=16")
+    assert "sha256" not in rows[0] and "entropy" not in rows[0]
+    start, _, end = read_log()
+    assert start["entropy"] is start["sha256"] is False
+    assert "exec_map" not in start and "map_slots" not in end
+    for name in ("capture", "process_dump", "write_snapshot"):
+        assert end["profile"]["stages"][name]["calls"] == 1, name
+    # Compare every edge and weight with QEMU's independent dispatch log.
+    # This includes indirect calls, returns and thousands of cold loader TBs.
+    run(os.getenv("CC", "cc"), "-O2", FIXTURES / "compiler.c", "-o", "compiler")
+    run("qemu-x86_64", "-d", "exec,nochain", "-D", "dispatch.log", "-plugin",
+        f"./libanchor.so,exec_map=1,map_edges=1,map_limit=65536,map_edge_limit=131072,out={LOG}", "./compiler")
+    trace = [int(m[1], 16) for line in Path("dispatch.log").read_text().splitlines()
+             if (m := re.search(r"^Trace \d+: .*\[[\da-f]+/([\da-f]+)/", line))]
+    events = read_log()
+    blocks = {r["id"]: int(r["pc"], 16) for r in events if r["event"] == "exec_block"}
+    assert len(trace) > 10 and not events[-1]["map_missed"] and not events[-1]["map_edges_missed"]
+    assert Counter(trace) == {blocks[r["id"]]: r["visits"] for r in events if r["event"] == "exec_block"}
+    assert Counter(zip(trace, trace[1:])) == {
+        (blocks[r["src"]], blocks[r["dst"]]): r["visits"] for r in events if r["event"] == "exec_edge"}
+    print("OK  map counters, QEMU dispatch log, transition weights, range breaks, bounded storage and profiling")
+
+
+def map_system_tests():
+    for bits, target in [(32, "system-i386"), (64, "system-x86_64")]:
+        arg = f"./libanchor.so,out={LOG},exec_map=1,map_edges=1,guest_bits={bits},profiler=1"
+        assemble("context", bits, rom=True, define="CRYPTO_SPACES")
+        run(*system_command(target, arg+",map_modules=0,map_from=0x51000,map_to=0x51000"), expected=1)
+        events = read_log()
+        blocks = [e for e in events if e["event"] == "exec_block"]
+        assert {e["cr3"]: e["visits"] for e in blocks} == {"0x1000": 4, "0x4000": 1}, blocks
+        assert not any(e["event"] == "exec_edge" for e in events)
+        assert not any("module" in e for e in blocks)
+        assemble("context", bits, rom=True, define="CRYPTO_ROUND")
+        run(*system_command(target, arg+",map_from=0x30000"), expected=1)
+        events = read_log()
+        mapped = {e["pc"]: e.get("module") for e in events if e["event"] == "exec_block"}
+        second = "0x7f8000041000" if bits == 64 else "0x41000"
+        assert mapped["0x31000"] == mapped[second] == "demo.dll" and mapped["0x51000"] == "host.exe", mapped
+        assemble("context", bits, rom=True, define="CRYPTO_HOT")
+        for extra, field in [("", "filter_revalidated"), (",crypto_filter_ttl=1ms", "filter_fast")]:
+            arg = f"./libanchor.so,out={LOG},crypto=1,crypto_module=excluded.dll,guest_bits={bits},profiler=1"
+            run(*system_command(target, arg + extra), expected=1)
+            events = read_log()
+            assert len(events) == 2 and not events[-1]["crypto_matches"]
+            assert events[-1]["profile"][field] > 10000, events[-1]
+    print("OK  system maps, CR3 separation, module metadata, strict and timed filter caches")
+
+
+
 def crypto_system_tests():
     for bits, target in [(32, "system-i386"), (64, "system-x86_64")]:
         assemble("context", bits, rom=True, define="CRYPTO_ROUND")
@@ -1119,6 +1223,10 @@ def report_tests(zstd, checker, browser):
         run(checker, original, "report=never/written.html")
         assert not Path("never").exists()
         run(checker, original, "report=alias.ini", expected=1)
+    run("python3", FIXTURES.parents[1] / "tools" / "anchor_report.py", "signals.html", "run.html",
+        "map.html", "-o", "bundle.html", "--annotations", "annotations.json")
+    assert Path("bundle.html").stat().st_mode & 0o077 == 0
+    assert "</script><script>unexpected()" not in Path("bundle.html").read_text()
     report_engine("run.html", "user")
     if browser:
         run("node", FIXTURES.parent / "browser.mjs", external, timeout=50)
@@ -1216,6 +1324,11 @@ def thread_tests():
     run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", "-pthread", "-no-pie",
         FIXTURES / "threads.c", "-o", "threads")
     addr = symbol("threads", "marker")
+    for graph in (0, 1):
+        run("qemu-x86_64", "-plugin", f"./libanchor.so,out={LOG},exec_map=1,map_edges={graph},"
+            f"map_from={addr},map_to={addr}", "./threads")
+        _, block, stats = read_log()
+        assert block["pc"] == addr and block["visits"] == 404 and stats["map_edges"] == 0
     base = f"va={addr},peb_walk=0,regs=0"
     for extra, expected in [(",once=0,every=10,every_per_vcpu=1", 44),
                             (",once=0,every=10", 41), (",count=17,every=2,every_per_vcpu=1", 17)]:
@@ -1321,7 +1434,17 @@ def fork_tests():
         assert payload(hits[0]) == payload(hits[1])
         assert sum(h["report_embedded"] for h in hits) == 1
         assert sum(x["event"] == "snapshot_data" for x in report_records("fork.html")) == 1
-    print("OK  fork, independent child writes, JSONL integrity, parent socket lifetime")
+    start = symbol("fork", "main")
+    for graph in (0, 1):
+        arg = (f"./libanchor.so,exec_map=1,map_edges={graph},map_from={min(int(start,16),int(addr,16))},"
+               f"map_to={max(int(start,16),int(addr,16))},out={LOG},profiler=1,control=fork.sock")
+        run("qemu-x86_64", "-plugin", arg, "./fork")
+        events = read_log()
+        blocks = [e for e in events if e["event"] == "exec_block"]
+        assert [e["host_pid"] for e in blocks if e["pc"] == start] == [events[0]["pid"]], blocks
+        assert len({e["host_pid"] for e in blocks if e["pc"] == addr}) == 2, blocks
+        assert all(e["visits"] == 1 for e in blocks if e["pc"] == addr)
+    print("OK  fork, independent child writes and maps, JSONL integrity, parent socket lifetime")
 
 
 def loader_change_tests():
@@ -1579,7 +1702,8 @@ def control_tests():
     assemble("control", 64)
 
     def toggle(guest):
-        assert not command("stats")["anchors"][0]["active"]
+        live = command("stats")
+        assert not live["anchors"][0]["active"] and "translate" in live["profile"]["stages"]
         assert command("why test")["anchors"][0]["reason"] == "disabled"
         assert command("disable")["error"] == "missing_anchor"
         assert command("enable missing")["error"] == "unknown_anchor"
@@ -1607,7 +1731,7 @@ def control_tests():
         step(guest)
         assert command("stats test")["anchors"][0]["hits"] == 0
 
-    events = interactive(f"dumpdir=dumps,name=test,{MARK},enabled=0,count=2,every=2,"
+    events = interactive(f"profiler=1,dumpdir=dumps,name=test,{MARK},enabled=0,count=2,every=2,"
                          "every_per_vcpu=1,dumpva=rdi,dumplen=16,dump.head=rdi:4,diff=pages", toggle)
     hits = events[1:-1]
     assert [(h["generation"], h["hit"]) for h in hits] == [(0, 1), (0, 2), (1, 1)]
@@ -1829,6 +1953,7 @@ def main():
                 patch_tests()
                 link_tests()
                 crypto_tests(checker)
+                execution_map_tests(checker)
                 report_tests(zstd, checker, args.browser)
                 write_failure_tests()
                 example_tests()
@@ -1840,6 +1965,7 @@ def main():
                 system_tests()
                 loader_change_tests()
                 crypto_system_tests()
+                map_system_tests()
             if args.large:
                 large_test()
             if args.bench or args.bench_only:

@@ -46,11 +46,16 @@ PERF_CASES = ("empty", "xxh64", "crc32", "zstd", "openssl-chacha20", "nettle-aes
               "openssl-sha256", "nettle-sha512", "openssl-sha3-256", "sodium-blake2b", "libblake3")
 
 
-def build_guest():
+def build_guest(openssl_major):
     flags = shlex.split(run("pkg-config", "--cflags", "--libs", *PACKAGES))
+    if openssl_major:
+        flags[flags.index("-lcrypto")] = "-l:libcrypto.so." + openssl_major
     run(os.getenv("CC", "cc"), "-O2", "-Wall", "-Wextra", FIXTURES / "crypto-libs.c",
         "-o", "guest", *flags)
     versions = run("pkg-config", "--modversion", *PACKAGES).splitlines()
+    versions[0] = run("./guest", "--openssl-version").strip()
+    if openssl_major:
+        assert versions[0].startswith("OpenSSL " + openssl_major + "."), versions[0]
     print("  ".join(f"{p} {v}" for p, v in zip(PACKAGES, versions)))
     print(run("qemu-x86_64", "--version").splitlines()[0])
 
@@ -120,8 +125,10 @@ def check_accuracy(plugin, cpu, sizes, compact):
     return f1, clean == controls
 
 
-def check_cost(plugin, cpu, repeats, reference, guest_loops, cases):
+def check_cost(plugin, cpu, repeats, reference, guest_loops, cases, spills):
     builds = [(plugin, False, "off"), (plugin, True, "on"), (plugin, "compact", "compact")]
+    if not spills:
+        builds.append((plugin + ",crypto_spills=1", True, "spills"))
     if reference:
         builds.insert(0, (reference, False, "previous"))
     print(f"Medians of {repeats} whole-process runs, 64 KiB x {guest_loops}, one warm-up per mode.")
@@ -147,7 +154,8 @@ def system_cost(plugin, repeats):
     modes = [("off", "", 0), ("on", ",crypto=1", 8),
              ("compact", ",crypto=1,crypto_compact=1", 1),
              ("exact", ",crypto=1,crypto_min=exact", 0),
-             ("excluded", ",crypto=1,crypto_module=other.dll", 0)]
+             ("excluded", ",crypto=1,crypto_module=other.dll", 0),
+             ("ttl-1ms", ",crypto=1,crypto_module=other.dll,crypto_filter_ttl=0.001", 0)]
     print(f"Medians of {repeats} runs with one warm-up. 125000 visits to a TB with 8 motifs.")
     for bits, target in [(32, "system-i386"), (64, "system-x86_64")]:
         print(run("qemu-" + target, "--version").splitlines()[0])
@@ -178,7 +186,9 @@ def main():
     parser.add_argument("--loops", type=int, default=32, help="64 KiB calls in each timed process")
     parser.add_argument("--bench-only", action="store_true")
     parser.add_argument("--system", action="store_true", help="time 32- and 64-bit system guests only")
+    parser.add_argument("--openssl-major", choices=["3", "4"], help="select an installed libcrypto ABI for the guest")
     parser.add_argument("--compact", action="store_true", help="test accuracy in compact mode")
+    parser.add_argument("--spills", action="store_true", help="include fixed stack offsets in the instruction analysis")
     parser.add_argument("--min-f1", type=float, help="fail if family F1 falls below this value or controls fire")
     parser.add_argument("--cases", nargs="+", default=PERF_CASES, help="timed cases only",
                         choices=sorted(name for names in CASES.values() for name in names.split()))
@@ -190,7 +200,9 @@ def main():
         parser.error("sizes must be multiples of 16 between 16 and 65536")
     if args.min_f1 is not None and (args.bench_only or args.system or not 0 <= args.min_f1 <= 1):
         parser.error("--min-f1 needs an accuracy run and a threshold from 0 to 1")
-    plugin = args.plugin.resolve(strict=True)
+    plugin = str(args.plugin.resolve(strict=True))
+    if args.spills:
+        plugin += ",crypto_spills=1"
     ref = args.reference and args.reference.resolve(strict=True)
     original = Path.cwd()
     with tempfile.TemporaryDirectory(prefix="anchor-profile-") as work:
@@ -199,13 +211,13 @@ def main():
             if args.system:
                 system_cost(plugin, args.n or 7)
                 return
-            build_guest()
+            build_guest(args.openssl_major)
             if not args.bench_only:
                 f1, clean = check_accuracy(plugin, args.cpu, args.sizes, args.compact)
                 if args.min_f1 is not None and (f1 < args.min_f1 or not clean):
                     raise SystemExit("Accuracy threshold failed or a negative control was labelled")
             if args.n:
-                check_cost(plugin, args.cpu, args.n, ref, args.loops, args.cases)
+                check_cost(plugin, args.cpu, args.n, ref, args.loops, args.cases, args.spills)
         finally:
             os.chdir(original)
 

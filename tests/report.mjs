@@ -107,3 +107,82 @@ for (const patch of [{confidence:'constructor'}, {rule_id:23}, {evidence:[{}]}, 
   const x = {...c, crypto:{...c.crypto,...patch}};
   assert.throws(() => new Run().add(x), /событие/);
 }
+
+// A function only gets the strength supported by its patterns. Hardware
+// instructions and equivocal operations stay visible as individual facts.
+const groups = groupFindings(signals.rows);
+assert.equal(groups.length, 1);
+const fns = groups[0].functions;
+assert.equal(fns.find(f => f.name === 'test_marker').families[0].best, 'strong');
+assert.equal(fns.find(f => f.name === 'simd').families[0].widths[0], 128);
+const aes = fns.find(f => f.name === 'hardware').families.find(f => f.algorithm === 'AES');
+assert.equal(aes.instructions, 2);
+assert.equal(aes.patterns, 0);
+assert.match(aes.detail, /SM4/);
+assert.equal(aes.rules.length, 2);
+const stripped = {...signals.rows[0],symbol:undefined,rip:'0xfffffffffffee003'};
+assert.equal(groupFindings([stripped])[0].functions[0].name, '0xfffffffffffee000 … +ff');
+assert.equal(groupFindings([stripped,{...stripped, cr3:'0x5000'}]).length, 2);
+const graph = executionGraph(load('map.html'));
+assert.equal(graph.nodes.length, 6);
+assert.equal(graph.edges.length, 7);
+assert.equal(graph.edges.reduce((n,e) => n+e.visits,0), 13);
+assert.equal(graph.nodes.find(v => v.symbol === 'merge').outgoing[0].visits, 3);
+const windowGraph = executionGraph(run);
+assert.equal(windowGraph.source,'history');
+assert.ok(windowGraph.nodes.length > 0);
+const isolated = executionGraph({rows:[{history:[{pc:'0x10'}]},{history:[{pc:'0x20'}]}],
+  blocks:[],tails:new Map()});
+assert.equal(isolated.edges.length,0);
+const together = parseRuns(readFileSync('bundle.html','utf8'));
+assert.equal(together.length, 3);
+assert.equal(together[0].title,'signals.html');
+assert.equal(together[1].rows.length,82);
+assert.equal(together[2].blocks.length,6);
+assert.ok(together.every(r => r.bad === 0));
+const encoded = new TextEncoder().encode('{"event":"run_boundary","name":"два"}\r\n'+readFileSync('run.jsonl','utf8').trim());
+const fragments = {name:'file',stream() {
+  let off = 0;
+  return new ReadableStream({pull(c) {
+    if (off >= encoded.length) return c.close();
+    c.enqueue(encoded.subarray(off,off+11)); off += 11;
+  }});
+}};
+const [split] = await readFileRuns(fragments,() => false);
+assert.equal(split.title,'два');
+assert.equal(split.rows.length,run.rows.length);
+assert.equal(split.bad,0);
+assert.deepEqual(await readFileRuns(fragments,() => true),[]);
+const matrix = compareMatrix([signals,parsed,mixed]);
+assert.equal(matrix.length,18);
+assert.equal(matrix.filter(row => row.different).length,7);
+assert.ok(matrix.filter(row => !row.different).every(r => r.items.length === 3));
+// With no TID, adjacent samples from different vCPUs are independent.
+const byCPU = [{...a,tid:null,vcpu:0},{...b,tid:null,vcpu:1}];
+assert.equal([...memoryPairs(run,byCPU,[])].length,0);
+assert.deepEqual([...memoryPairs(run,byCPU.map(h => ({...h,tid:17})),[])].map(p => p.name),['','tail']);
+const changes = await scanChanges(memoryPairs(run,run.rows,[]));
+assert.equal(changes.compared,10);
+assert.ok(changes.ranges.some(r => r.pair.h === b && r.start === 4099 && r.length === 1));
+assert.ok(changes.ranges.some(r => r.pair.h.hit === 5 && r.start === 4095 && r.length === 2));
+assert.equal(changes.availability,0);
+assert.deepEqual((await scanChanges(memoryPairs(run,run.rows,[]),{limit:3})).ranges.map(r=>r.order),
+  changes.ranges.slice(0,3).map(r=>r.order));
+const same = await scanChanges(memoryPairs(run,run.rows,[load('run.html')]));
+assert.equal(same.count,0);
+assert.equal(same.compared,12);
+const holesScan = await scanChanges(memoryPairs(holes,holes.rows,[]));
+assert.equal(holesScan.changed,0);
+assert.equal(holesScan.availability,4096);
+assert.equal(holesScan.ranges[0].start,4096);
+assert.equal((await scanChanges(memoryPairs(run,run.rows,[]),{budget:1})).limited,true);
+await assert.rejects(scanChanges(memoryPairs(run,run.rows,[]),{cancelled:()=>true}), /остановлен/);
+assert.throws(() => unreadable({zero_holes_truncated:true}), /пропусков/);
+assert.ok(unreadable({zero_holes_count:1,zero_holes:[{off:2,len:2}],captured_len:4})(3));
+const exported = annotations(signals.rows,new Map());
+assert.equal(exported.format,'anchor.annotations');
+assert.equal(exported.items.length,11);
+assert.ok(exported.items[0].comment.includes('CHACHA.QR32'));
+const formula = {...a,name:'  =1+1'};
+assert.match(csvEvents([formula],new Map([[eventId(formula),'@sum("x")']])),/"'  =1\+1"/);
+assert.match(csvEvents([formula],new Map([[eventId(formula),'@sum("x")']])),/"'@sum\(""x""\)"/);

@@ -28,7 +28,7 @@ static void collect(const CryptoMatch *m, void *data)
     expected->count++;
 }
 
-static void check_at(const char *code, const char *id, CryptoLevel level, CryptoLevel minimum)
+static void check_mode(const char *code, const char *id, CryptoLevel level, CryptoLevel minimum, bool spills)
 {
     g_auto(GStrv) lines = g_strsplit(code, ";", -1);
     size_t n = g_strv_length(lines);
@@ -38,10 +38,49 @@ static void check_at(const char *code, const char *id, CryptoLevel level, Crypto
         ops[i].pc = 0x401000 + 4*i;
         ops[i].text = lines[i];
     }
-    crypto_software(ops, n, minimum, collect, &e);
+    crypto_software(ops, n, minimum, spills, collect, &e);
     if (id && !e.count) g_printerr("No match for %s in %.180s\n", id, code);
     g_assert_cmpuint(e.count, ==, id ? 1 : 0);
 }
+
+static void check_at(const char *code, const char *id, CryptoLevel level, CryptoLevel minimum)
+{
+    check_mode(code, id, level, minimum, false);
+    check_mode(code, id, level, minimum, true);
+}
+
+static void spill_tests(void)
+{
+    const char *before =
+        "movl %eax,-4(%rbp);movl %ebx,-8(%rbp);movl %ecx,-12(%rbp);movl %edx,-16(%rbp);"
+        "movl -8(%rbp),%eax;addl %eax,-4(%rbp);movl -4(%rbp),%eax;xorl %eax,-16(%rbp);"
+        "roll $16,-16(%rbp);movl -16(%rbp),%eax;addl %eax,-12(%rbp);movl -12(%rbp),%eax;"
+        "xorl %eax,-8(%rbp);roll $12,-8(%rbp);";
+    const char *after =
+        "movl -8(%rbp),%eax;addl %eax,-4(%rbp);movl -4(%rbp),%eax;xorl %eax,-16(%rbp);"
+        "roll $8,-16(%rbp);movl -16(%rbp),%eax;addl %eax,-12(%rbp);movl -12(%rbp),%eax;"
+        "xorl %eax,-8(%rbp);roll $7,-8(%rbp)";
+    g_autofree char *code = g_strconcat(before, after, NULL);
+    check_mode(code, "CHACHA.QR32", CRYPTO_STRONG, CRYPTO_STRONG, true);
+    check_mode(code, NULL, 0, CRYPTO_STRONG, false);
+    const char *clobber[] = { "movl %eax,(%r8)", "movl %eax,-15(%rbp)", "movb %al,-12(%rbp)",
+        "movq %rax,-8(%rbp)", "movl %eax,(%rsp)", "pushq %rbx", "addq $8,%rsp", "movq %rsp,%rbp",
+        "movl %edi,-8(%rbp,%rsi,4)", "movl %edi,-8(%rbp)", "xchgq %rbp,%rsi", "rep stosb" };
+    for (unsigned i = 0; i < G_N_ELEMENTS(clobber); i++) {
+        g_autofree char *broken = g_strconcat(before, clobber[i], ";", after, NULL);
+        check_mode(broken, NULL, 0, CRYPTO_STRONG, true);
+    }
+    const char *intel =
+        "mov dword ptr [rsp + 0x10],eax;mov dword ptr [rsp + 0x14],ebx;"
+        "mov dword ptr [rsp + 0x18],ecx;mov dword ptr [rsp + 0x1c],edx;"
+        "add dword ptr [rsp+16],ebx;xor edx,dword ptr [rsp+16];rol edx,16;"
+        "add ecx,edx;xor ebx,ecx;rol ebx,12;"
+        "add dword ptr [rsp+16],ebx;xor edx,dword ptr [rsp+16];rol edx,8;"
+        "add ecx,edx;xor ebx,ecx;rol ebx,7";
+    check_mode(intel, "CHACHA.QR32", CRYPTO_STRONG, CRYPTO_STRONG, true);
+    check_mode(intel, NULL, 0, CRYPTO_STRONG, false);
+}
+
 
 static void check(const char *code, const char *id, CryptoLevel level)
 {
@@ -265,6 +304,7 @@ static void mutation_tests(void)
 int main(void)
 {
     isa_tests();
+    spill_tests();
     pattern_tests();
     aggregate_tests();
     mutation_tests();

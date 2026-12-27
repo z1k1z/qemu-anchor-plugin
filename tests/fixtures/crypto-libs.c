@@ -159,6 +159,10 @@ static int library_call(const char *test, size_t size)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--openssl-version")) {
+        puts(OpenSSL_version(OPENSSL_VERSION));
+        return 0;
+    }
     if (argc != 4) return 1;
     size_t size = strtoul(argv[2], NULL, 10), repetitions = strtoul(argv[3], NULL, 10);
     if (!size || size > sizeof(input) || size % 16 || !repetitions) return 1;

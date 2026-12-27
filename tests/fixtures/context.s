@@ -163,6 +163,20 @@ long_mode:
     image 0x23000,0x50000,0x24000
     image 0x23100,0x30000,0x24100
     image 0x23200,0x40000,0x24100
+.ifdef COMPILER_FIXTURE
+    # The test PE has no imports or runtime data. Place its unchanged text
+    # at host.exe+0x1000 and call the entry with Windows x64 shadow space.
+    mov $compiler_text,%esi
+    mov $0x51000,%edi
+    mov $(compiler_end-compiler_text),%ecx
+    rep movsb
+    mov $(0x51000+ENTRY_OFF),%eax
+    sub $32,%rsp
+    call *%rax
+    add $32,%rsp
+    out %al,$0xf4
+    hlt
+.endif
 .ifdef CRYPTO_SPACES
     # Same instruction addresses, two page-table roots. Returning to the
     # first root must not create another finding for the same code.
@@ -400,6 +414,11 @@ round_end:
 other_rotation:
     ror $25,%ebx
     ret
+.endif
+.ifdef COMPILER_FIXTURE
+compiler_text:
+    .incbin "compiler.text"
+compiler_end:
 .endif
 .code16
 .org 0xfff0

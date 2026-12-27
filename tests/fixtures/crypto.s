@@ -4,6 +4,7 @@
 .text
 _start:
     mov $7,%esi
+.type test_marker,@function
 test_marker:
     add %ebx,%eax
     xor %eax,%edx
@@ -20,6 +21,8 @@ chacha_end:
     rol $7,%ebx
     dec %esi
     jnz test_marker
+.size test_marker,.-test_marker
+.type partial,@function
 partial:
     add %ebx,%eax
     xor %eax,%edx
@@ -29,6 +32,8 @@ partial:
 partial_end:
     rol $12,%ebx
     jmp blake
+.size partial,.-partial
+.type blake,@function
 blake:
     add %ebx,%eax
     add %edi,%eax
@@ -46,6 +51,8 @@ blake:
 blake_end:
     ror $7,%ebx
     jmp salsa
+.size blake,.-blake
+.type salsa,@function
 salsa:
     lea (%eax,%edx),%esi
     rol $7,%esi
@@ -61,6 +68,8 @@ salsa:
 salsa_end:
     xor %esi,%eax
     jmp sha
+.size salsa,.-salsa
+.type sha,@function
 sha:
     mov %ebx,%eax
     mov %ebx,%ecx
@@ -71,6 +80,8 @@ sha:
 sha_end:
     xor %ecx,%eax
     jmp hardware
+.size sha,.-sha
+.type hardware,@function
 hardware:
     pxor %xmm1,%xmm1
 aes:
@@ -84,6 +95,8 @@ sha256:
 clmul:
     pclmulqdq $0x11,%xmm1,%xmm0
     jmp simd
+.size hardware,.-hardware
+.type simd,@function
 simd:
     paddd %xmm1,%xmm0
     pxor %xmm0,%xmm3
@@ -109,6 +122,7 @@ simd:
 simd_end:
     por %xmm4,%xmm1
     jmp negative
+.size simd,.-simd
 negative:
     # Immediate bytes look like an opcode. Rotations use unrelated inputs.
     mov $0xdc380f66,%eax

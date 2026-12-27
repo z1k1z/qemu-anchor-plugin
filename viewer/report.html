@@ -1,0 +1,2255 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Anchor · Отчёт QEMU</title>
+<style>
+:root{color-scheme:dark;--bg:#181a1d;--pane:#1e2125;--bar:#202328;--box:#25292e;--hover:#2c3036;
+ --line:#363b42;--edge:#454b52;--fg:#ebeeef;--dim:#a4adb7;--faint:#858f9b;--active:#d3ed7b;--ink:#19200e;
+ --sel:#2a342c;--mint:#84d9bb;--blue:#8ebff7;--amber:#f5bf7d;--red:#ff918b;--plot:#15171a;--map:#94cabe;
+ --mono:"SFMono-Regular",Consolas,"Liberation Mono","DejaVu Sans Mono",monospace;--side:clamp(326px,26vw,406px)}
+:root[data-theme=day]{color-scheme:light;--bg:#f4f4f0;--pane:#fff;--bar:#fafbf8;--box:#f0f1ec;--hover:#e6ebe7;
+ --line:#d5dad6;--edge:#bcc5c0;--fg:#1a2426;--dim:#4d5e63;--faint:#637579;--active:#426719;--ink:white;
+ --sel:#e5efdc;--mint:#127052;--blue:#1d6099;--amber:#914606;--red:#ae3136;--plot:#fcfdf9;--map:#317876}
+*{box-sizing:border-box;scrollbar-color:var(--edge) transparent;scrollbar-width:thin}
+[hidden]{display:none!important}
+body{margin:0;color:var(--fg);background:var(--bg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+ height:100dvh;display:flex;flex-direction:column;overflow:hidden;font-variant-numeric:tabular-nums}
+header,.row,.tools,.tabs,.bar,footer,#views,.brand,.actions,.run-label,.search,.time-info .row{display:flex;align-items:center;gap:10px}
+.row,.bar,.tools,.tabs,footer{flex-wrap:wrap}
+h1,h2,h3,p{margin:0}h1{font:700 23px/1 var(--mono);letter-spacing:-1.3px}
+h2{font-size:23px;font-weight:650;letter-spacing:-.7px;line-height:1.32;overflow-wrap:anywhere}
+h3,.label{font:650 10.5px/1.5 system-ui,sans-serif;letter-spacing:1.15px;color:var(--dim);text-transform:uppercase}
+p{line-height:1.55;overflow-wrap:anywhere}p+p{margin-top:7px}small,.dim,footer{color:var(--dim);font-size:12px}
+.push{margin-left:auto}.mint{color:var(--mint)}.blue{color:var(--blue)}.warn{color:var(--amber)}.err{color:var(--red)}
+code,pre,.mono,#offset,kbd{font:13px/1.55 var(--mono);font-variant-numeric:tabular-nums}
+pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+hr{border:none;border-top:1px solid var(--line);margin:5px 0}
+[data-i]{display:inline-flex;align-items:center;justify-content:center;flex:none}
+button,select,input,textarea,.button{font:inherit;font-size:13px;color:var(--fg);background:var(--box);border:1px solid var(--edge);
+ border-radius:4px;max-width:100%;padding:5px 10px;line-height:20px;min-width:0}
+button,.button{display:inline-flex;align-items:center;justify-content:center;gap:7px;text-decoration:none}
+button,.button,select,summary{cursor:pointer}select{padding:5px 7px;text-overflow:ellipsis}
+button:enabled:hover,.button:hover,select:hover{background:var(--hover);border-color:var(--faint)}
+button:disabled,select:disabled{opacity:.52;cursor:default}
+input:focus,textarea:focus,button:focus-visible,select:focus,.button:focus-within,summary:focus-visible,[tabindex]:focus-visible{
+ outline:2px solid var(--active);outline-offset:1px}
+input::placeholder,textarea::placeholder{color:var(--faint);opacity:1}.icon{padding:7px;background:transparent;border-color:transparent;color:var(--dim)}
+.primary{color:var(--ink);background:var(--active);border-color:var(--active);font-weight:650}
+.primary:enabled:hover,.primary:hover{color:var(--ink);background:color-mix(in srgb,var(--active),var(--fg) 17%);border-color:var(--active)}
+button[aria-pressed=true],button[aria-expanded=true]{background:var(--sel);color:var(--active);border-color:var(--active)}
+[aria-pressed=true] [data-i=mark] svg,.marked svg{fill:currentColor}
+.small,footer button{padding:3px 8px;line-height:18px;font-size:12px}.small.icon{padding:4px}
+.file{position:absolute;height:1px;width:1px;opacity:0;pointer-events:none}
+header{height:55px;gap:15px;flex:none;padding:0 20px;background:var(--pane);border-bottom:1px solid var(--line)}
+.brand{gap:9px}.brand svg{color:var(--active);width:26px;height:29px}
+.brand-sub{color:var(--dim);font:11px var(--mono);letter-spacing:1px;white-space:nowrap}.brand-sub span{color:var(--edge)}
+.run-label{min-width:100px;border-left:1px solid var(--edge);padding-left:17px;gap:4px;color:var(--dim)}
+#activeRun{font:13px var(--mono);max-width:clamp(140px,18vw,330px);border-color:transparent;background-color:transparent;
+ padding:5px 0;color:var(--fg);opacity:1}#activeRun option{background:var(--pane)}#status{color:var(--dim);font-size:12px}
+.actions{gap:7px;flex:none}.actions .button{font-weight:500;white-space:nowrap}.menu{position:relative}
+.menu summary::-webkit-details-marker{display:none}.menu summary{list-style:none}
+.pop{position:absolute;right:0;top:calc(100% + 6px);z-index:10;background:var(--pane);border:1px solid var(--edge);
+ padding:6px;min-width:260px;box-shadow:0 8px 26px #0003;border-radius:6px}
+.pop button,.pop .button{border:none;width:100%;justify-content:space-between;background:none;padding:7px 10px}
+.pop h3{margin:7px 10px}.pop button span{font:11px var(--mono);color:var(--dim)}
+#views{height:41px;gap:2px;padding:0 12px;border-bottom:1px solid var(--line);flex:none;overflow-x:auto;background:var(--pane);
+ scrollbar-width:none}
+#views button{position:relative;height:100%;flex:none;padding:0 14px;gap:8px;
+ border:0;background:transparent;border-radius:0;color:var(--dim);font-weight:520}
+#views button:hover{color:var(--fg);background:var(--box)}
+#views button[aria-current=page]{box-shadow:inset 0 -2px var(--active);color:var(--active)}
+#views small{font:11px var(--mono);color:var(--faint)}#views small:empty{display:none}
+#notice,#compare{padding:7px 20px;overflow-wrap:anywhere;font-size:13px;flex:none;border-bottom:1px solid var(--line)}
+#notice{background:color-mix(in srgb,var(--amber) 9%,var(--bg));color:var(--amber)}
+#compare{background:var(--bar);color:var(--dim)}#comparison{font:12px var(--mono)}
+#peer{padding:2px 6px;max-width:250px}#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:12;
+ background:var(--fg);color:var(--bg);max-width:92vw;padding:9px 16px;font-size:13px;box-shadow:0 4px 20px #0003;border-radius:5px}
+#timeline{display:grid;grid-template-columns:var(--side) minmax(0,1fr);height:88px;flex:none;
+ border-bottom:1px solid var(--line);background:var(--plot)}
+.time-info{min-width:0;border-right:1px solid var(--line);padding:10px 17px}
+.time-info button{font-size:11px;background:none;border:none;padding:0;color:var(--active)}
+#duration{font-size:17px;letter-spacing:-.3px;margin:2px 0 0;white-space:nowrap}
+#timeHint{font-size:11.5px;line-height:20px}#track{position:relative;min-width:0;margin:0 19px}
+#ruler{position:absolute;top:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:none}
+#playhead,#brush{pointer-events:none;position:absolute;bottom:8px;top:23px;border-left:1px solid var(--active)}
+#playhead:before{content:"";position:absolute;top:-2px;left:-4px;border:4px solid transparent;border-top:6px solid var(--active)}
+#brush{background:color-mix(in srgb,var(--active) 12%,transparent);border-right:1px solid var(--active)}
+#timeTip{position:absolute;pointer-events:none;top:25px;padding:3px 7px;background:var(--box);border:1px solid var(--edge);
+ font:12px var(--mono);color:var(--fg);z-index:1;white-space:nowrap}
+main{display:grid;grid-template-columns:var(--side) minmax(0,1fr);flex:1;min-height:0}
+aside{background:var(--pane);border-right:1px solid var(--line);min-height:0;display:flex;flex-direction:column}
+.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;padding:11px 15px 13px;border-bottom:1px solid var(--line)}
+.wide,.filters>.row{grid-column:1/-1}.filters .row{gap:7px}.filters input,.filters select{width:100%;font-size:12.5px}
+.filters input,.filters select,.filters #marksOnly{background-color:var(--bg);padding-block:4px;border-color:var(--line)}
+#marksOnly[aria-pressed=true]{color:var(--active);border-color:var(--active);background:var(--sel)}
+.kind-row{flex-wrap:nowrap}#kind{flex:1}#clear{background:none;border:none;color:var(--dim);padding:2px 5px}
+#clear:hover{color:var(--fg)}#total{font-size:11px}.search{position:relative;color:var(--faint);gap:0}
+.search>span,.search kbd{position:absolute;pointer-events:none}.search>span{left:10px}.search input{padding-left:34px;padding-right:24px}
+.search kbd{right:10px;font-size:12px}.search:focus-within kbd,.search:has(input:not(:placeholder-shown)) kbd{display:none}
+#saved{padding:8px;background:var(--box);border:1px solid var(--line)}#saved .row{flex-wrap:nowrap}#saved .row+.row{margin-top:5px}
+#saved input,#saved select{flex:1}#signals{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+#list{overflow:auto;min-height:0;flex:1}
+.item{display:grid;grid-template-columns:minmax(0,1fr) auto;width:100%;text-align:left;background:none;border:0;
+ border-bottom:1px solid var(--line);padding:11px 16px;gap:3px 6px;border-radius:0;align-items:center;font-size:13px}
+.item:hover{background:var(--box)!important}.item[aria-current=true]{background:var(--sel)!important;box-shadow:inset 3px 0 var(--active)}
+.item .name{display:flex;gap:8px;align-items:center;min-width:0;font:600 13.5px/1.3 var(--mono)}
+.cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.item code{color:var(--dim);font-size:11px;text-align:right}
+.item .n,.item .addr{color:var(--dim);font:12px/1.45 var(--mono)}.item .addr{padding-left:14px}
+.item .n{text-align:right;font-size:11.5px}.item .marked{color:var(--active)}
+.finding{--tone:var(--mint)}.finding.exact{--tone:var(--blue)}.finding.partial{--tone:var(--amber)}.finding.hint{--tone:var(--dim)}
+.finding .rule,.finding .grade{color:var(--tone)}
+.item .rule{font:11px/1.3 var(--mono);padding-left:14px}.item .level{font-size:11px;text-align:right;line-height:15px}
+.dot{width:6px;height:6px;background:currentColor;flex:none;border-radius:50%}.finding .dot{border-radius:1px;transform:rotate(45deg)}
+#reason:not(:empty){border-left:3px solid var(--tone);background:color-mix(in srgb,var(--tone) 6%,var(--pane));
+ padding:13px 18px;margin:5px 0 14px}
+#reason p{margin:5px 0 0;max-width:100ch;overflow-wrap:anywhere;font-size:13.5px}
+#reason .rule{font-weight:650;overflow-wrap:anywhere}#reason .grade{font-weight:500;font-size:12px}
+#reason .rule+.grade{padding-left:12px;border-left:1px solid var(--edge)}
+.op{color:var(--mint);font-weight:600}.asm .turn{background:color-mix(in srgb,var(--amber) 5%,var(--pane))}
+.asm .turn .op,.asm .rotation{color:var(--amber)}
+.asm td{padding:7px 15px}.asm .encoding{color:var(--dim);font-size:12px}.asm .rotation{font-size:12px;white-space:nowrap}
+.asm tr:hover{background:var(--hover)}.asm td:first-child{white-space:nowrap}
+footer{padding:8px 15px;border-top:1px solid var(--line);gap:5px;font:11.5px var(--mono)}
+article,#workspace{overflow:auto;padding:21px clamp(18px,2.1vw,38px) 36px;min-width:0}
+#focus{max-width:1420px;margin:auto}#headline{align-items:center;gap:12px}#headline h2{font-family:var(--mono)}
+#meta{margin:6px 0 15px;gap:4px 16px;color:var(--dim)}#meta .mono{font-size:12px}
+#meta span,#links,#summary,#compare,#facts{overflow-wrap:anywhere}#links:not(:empty){margin-bottom:13px}
+#headline .push{font-size:12px;color:var(--dim)}#headline button+button{margin-left:-8px}
+#notePanel{margin:0 0 16px}#note{flex:1;min-width:min(100%,260px);resize:vertical}
+.badge{font:12px/1.6 var(--mono);color:var(--dim);border-left:1px solid var(--edge);padding:0 0 0 12px;overflow-wrap:anywhere}
+.tabs{gap:22px;border-bottom:1px solid var(--line);margin:5px 0 15px}
+.tabs button{padding:9px 0;background:none!important;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--dim);font-weight:550}
+.tabs button[aria-selected=true]{color:var(--active);border-color:var(--active)}.tabs button:hover{color:var(--fg)}
+.box{border:1px solid var(--line);background:var(--pane);border-radius:4px;overflow:auto;margin:13px 0}
+.pad{padding:14px 17px}.bar{padding:10px 15px;border-bottom:1px solid var(--line);gap:9px}
+.bar:last-child{border:0}.tools{gap:8px}.tools select{max-width:min(100%,300px)}
+#summary{padding-top:8px}.path{font:12px/1.55 var(--mono);color:var(--dim);overflow-wrap:anywhere}
+.hex-scroll{overflow:auto;padding:9px 0 12px;background:var(--plot)}
+.hexgrid{width:max-content;padding:0 16px;font:13px/1.83 var(--mono)}
+.hexrow{display:flex;align-items:center}.hexrow .off{width:11ch;color:var(--dim)}
+.hexrow .byte{display:inline-block;width:3ch;text-align:center;border-radius:2px}.hexrow .byte:nth-child(9){margin-right:1ch}
+.hexrow .ascii{margin-left:3ch;white-space:pre;color:var(--dim)}.hexrow:first-child{color:var(--faint);padding:2px 0 7px}
+.changed{color:var(--amber);background:color-mix(in srgb,var(--amber) 15%,transparent)}
+.hole{color:var(--red);background:color-mix(in srgb,var(--red) 12%,transparent)}.legend{gap:8px;font-size:12px}
+#offset{width:10ch;padding:4px 7px}.foot{padding:10px 15px;border-top:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font:13px/1.55 var(--mono);text-align:left}
+td,th{padding:7px 15px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;vertical-align:middle}
+th{color:var(--dim);font:550 12px system-ui,sans-serif;background:var(--box)}
+tr:last-child td{border-bottom:0}td:first-child{color:var(--blue)}tr.mod td:last-child{color:var(--amber)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:13px}
+.cols .box{margin:0}.hint{padding:25px 20px;color:var(--dim)}.graph{flex:1;min-width:150px;height:54px;cursor:crosshair}
+.graph line{stroke:var(--edge)}.graph polyline{fill:none;stroke:var(--mint);stroke-width:1.6;vector-effect:non-scaling-stroke}
+.graph circle{fill:var(--mint);stroke:var(--pane);stroke-width:1.5}.metrics{display:flex;align-items:center;gap:25px;padding:12px 16px}
+.metrics strong{font:600 16px/1.7 var(--mono);display:block}.metrics .label{font-size:10px;letter-spacing:1px}
+#raw{max-height:68vh;overflow:auto}#raw pre{font-size:12px}details summary{color:var(--blue)}
+#message{font-size:13px;color:var(--amber);overflow-wrap:anywhere}#stats{background:transparent;padding:10px 0;
+ border:none;border-top:1px solid var(--line);border-radius:0;margin-top:22px}
+#stats summary{color:var(--dim);font-size:12px}#stats pre{margin-top:12px}
+#workspace{flex:1;min-height:0;padding:24px clamp(18px,3vw,54px) 48px}
+.sectionHead{margin:0 0 7px}.intro{font-size:13px;margin:0 0 20px;max-width:115ch}
+#workspace .empty,.empty{display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:12px;
+ margin:7vh auto;max-width:680px;padding:24px;border-left:2px solid var(--active);background:var(--pane)}
+.link{background:none;border:none;padding:0;justify-content:flex-start;text-align:left;
+ color:var(--blue);font:13px/1.5 var(--mono);overflow-wrap:anywhere}
+.link:hover{background:none!important;color:var(--active);text-decoration:underline}
+.link.mint{color:var(--mint)}.link.warn{color:var(--amber)}
+.tablebox tr:hover,.tablebox tr:has([aria-current=true]){background:var(--sel)}
+.tablebox th{white-space:nowrap}.tablebox td{height:36px}
+.pager{padding:0 4px}.groupGrid{display:grid;grid-template-columns:clamp(245px,24vw,380px) minmax(0,1fr);
+ gap:clamp(20px,3vw,56px);align-items:start}
+.tree{border-right:1px solid var(--line);padding-right:18px;position:sticky;top:0;max-height:calc(100dvh - 200px);overflow:auto}
+.tree input{width:100%;margin-bottom:13px}.tree summary{font-weight:550;overflow-wrap:anywhere;color:var(--fg);padding:7px 0}
+.tree summary::marker{color:var(--faint)}.tree details{margin:0 0 10px}
+.fn{border-radius:0;border:none;text-align:left;background:none;display:flex;justify-content:flex-start;width:100%;
+ padding:8px 11px 8px 20px;font:13px var(--mono);gap:10px}
+.fn .push{font-size:11px;color:var(--dim)}.fn[aria-current=true]{background:var(--sel);color:var(--active);box-shadow:inset 2px 0 currentColor}
+.summaryPanel{max-width:1250px;min-width:0;overflow-wrap:anywhere}.summaryPanel h2{font-size:22px;margin:6px 0}
+.summaryLine{margin-bottom:18px}.family{border-top:1px solid var(--line);padding:16px 0 18px}
+.family strong{font:600 16px var(--mono)}.family .grade{font-size:12px}.family p{margin:9px 0 10px;max-width:90ch}
+.family .dim.row{gap:20px}.family .dim .mono{font-size:12px}
+.ruleList{margin:10px 0;gap:13px}.family summary,.neighbors summary{color:var(--dim);font-size:12px}
+.family .rule{font-size:12px}.matrix td,.matrix th{min-width:210px;max-width:330px}
+.matrix .row{flex-wrap:nowrap;justify-content:space-between}.matrix .link{max-width:32ch}.matrix .dim{font-size:11.5px}
+.matrix td:first-child,.matrix th:first-child{position:sticky;left:0;z-index:1;background:var(--bar);border-right:1px solid var(--line)}
+.profile{margin-top:22px}.profile .metrics{flex-wrap:wrap;gap:15px 32px}.meter{height:7px;min-width:88px;background:var(--line)}
+.meter div{height:100%;background:var(--map)}.profile details{margin-top:20px}
+.scanTools{padding:14px 0;border-block:1px solid var(--line)}.scanTools label.row{gap:5px;font-size:13px;color:var(--dim)}
+input[type=checkbox]{accent-color:var(--active)}.scanStatus{padding:17px 0 12px}.diffSummary{gap:24px;margin-bottom:12px}
+.heatBox{padding:14px 16px 10px;background:var(--plot)}.heatBox>.row{margin-top:9px;min-height:20px}
+#heat{width:100%;display:block;cursor:crosshair}.heatBox .mono{font-size:12px;overflow-wrap:anywhere}
+.scale{display:inline-flex;gap:2px}.scale span{width:10px;height:10px;background:var(--map)}
+.mapGrid{display:grid;grid-template-columns:clamp(256px,24vw,380px) minmax(0,1fr);gap:clamp(20px,2.4vw,36px);align-items:start;margin-top:22px}
+.mapList,.connections{min-width:0}.mapList .box{margin-top:0}.mapList td:last-child,.mapList th:last-child{text-align:right}
+.mapList table{table-layout:fixed}.mapList td:last-child,.mapList th:last-child{width:126px;white-space:nowrap}
+.mapList .cut{display:block;width:100%}.mapList .cut[aria-current=true]{color:var(--active);font-weight:600}
+.connections{position:sticky;top:0;overflow-wrap:anywhere}.connections .row strong{font-size:17px}
+.connections .mono.dim{font-size:12px;margin:4px 0 6px}.neighbors{margin-top:16px}
+.networkBox{background-color:var(--plot);background-image:radial-gradient(var(--line) .65px,transparent .8px);background-size:14px 14px;padding:9px 13px}
+#network{display:block;width:100%}#network.vertical{max-width:460px;margin:auto}#network text{font:13px var(--mono);fill:var(--fg);pointer-events:none}
+#network .netLabel,#network .netCount{font-size:11px;fill:var(--dim);letter-spacing:.5px}
+#network .edgeCount{font-size:12px;fill:var(--mint);paint-order:stroke;stroke-width:4px;stroke:var(--plot)}
+.vertex rect{fill:var(--bar);stroke:var(--edge)}.vertex[role=button]{cursor:pointer}
+.vertex[role=button]:hover rect,.vertex[role=button]:focus rect{stroke:var(--mint);fill:var(--hover)}
+.vertex.selected rect{fill:var(--sel);stroke:var(--active);stroke-width:1.5px}
+#network .selected text{fill:var(--active)}#network .selected .netCount{fill:var(--fg)}
+@media(max-width:1180px){#status{display:none}.metrics{flex-wrap:wrap;gap:12px 20px}
+ .asm td,.asm th{padding:7px 10px}#views button{padding:0 12px}}
+@media(max-width:980px){header{padding:0 14px;gap:12px}.brand-sub{display:none}.tabs{gap:12px}
+ .metrics .graph{flex-basis:100%}.asm .encoding{display:none}.asm td,.asm th{padding:7px 8px}.asm td{font-size:12px}
+ .groupGrid{grid-template-columns:225px minmax(0,1fr)}.mapGrid{grid-template-columns:225px minmax(0,1fr)}
+ .mapList th,.mapList td{padding-inline:9px}.mapList td:last-child,.mapList th:last-child{width:110px}}
+@media(max-width:760px){body{height:auto;min-height:100dvh;overflow:auto}header{min-height:56px;height:auto;flex-wrap:wrap;gap:8px;padding:9px 12px}
+ h1{font-size:20px}.brand{gap:6px}.brand svg{width:23px}.run-label{order:3;flex:1 0 100%;border:0;padding:0}
+ #activeRun{max-width:calc(100vw - 54px);font-size:12px;width:100%}#status{display:none}header .button{font-size:12px;padding:4px 7px}
+ .actions{gap:4px}.actions .icon{padding:5px}.actions [data-i=down]{display:none}
+ .pop{right:-30px}#views{height:39px;padding:0 2px;max-width:100vw}#views button{padding:0 10px;font-size:12px}
+ #timeline{display:block;height:74px;padding-top:4px}.time-info{display:flex;align-items:center;padding:0 12px;gap:10px;border:0}
+ .time-info .row{flex:1}.time-info h3{font-size:10px}#timeHint{display:none}#duration{margin:0;font-size:12px}
+ #track{height:53px;margin:0 13px}#timeTip{font-size:10px;max-width:95%;overflow:hidden}
+ main{display:block;height:auto;flex:none}aside{height:418px;max-height:max(330px,52dvh);border-bottom:1px solid var(--line);border-right:0}
+ .filters{padding:8px 12px;gap:5px}.filters input,.filters select,.filters #marksOnly{padding-block:3px}
+ #saved{padding:4px}aside:has(#saved:not([hidden])){max-height:none;height:auto}aside:has(#saved:not([hidden])) #list{max-height:230px;flex:auto}
+ .item{padding:9px 14px}.item .addr{font-size:11px}footer{padding:6px 13px}
+ article,#workspace{padding:16px 12px;overflow:visible}#workspace{max-width:100vw;width:100%}#focus{min-width:0}
+ h2,#headline h2{font-size:19px}.tabs{font-size:13px;gap:12px}.tabs button{padding-block:7px;font-size:12px}
+ #headline{gap:8px}#headline .badge{font-size:11px}#headline .icon{padding:5px}#headline .push{font-size:11px}
+ #meta{gap:4px 11px;margin:5px 0 12px}#meta .mono{font-size:11px}#reason:not(:empty){padding:11px 13px}
+ .pad{padding:13px}.bar{padding:10px}.box{max-width:100%;overflow:auto}.hexgrid{font-size:12px}
+ .asm .rotation{white-space:normal}.asm td:first-child{white-space:normal}.asm td{font-size:11px}
+ #signals{gap:6px}.metrics{padding:10px 12px}.metrics strong{font-size:14px}.tools{gap:6px}
+ .tablebox td,.tablebox th{padding:7px 10px}.matrix th:first-child,.matrix td:first-child{min-width:126px;max-width:150px;position:static}
+ .mapGrid,.groupGrid{display:flex;flex-direction:column;align-items:stretch;gap:16px}
+ .connections{position:static;order:-1}.mapList{max-height:420px;overflow:auto}.tree{position:static;max-height:220px;
+ border:0;border-bottom:1px solid var(--line);padding-right:0}.heatBox .mono{width:100%}
+ #notice,#compare{padding:8px 12px}#comparison{font-size:11.5px}#peer{margin:0;max-width:100%}
+ .scanTools .push{display:none}.mapControls input{min-width:120px;flex:1}.mapControls select{max-width:46%}
+ .tablebox td{font-size:12px}.sectionHead h2{font-size:19px}}
+@media(max-width:400px){.actions .button{gap:5px}header{padding-inline:9px;gap:4px}.brand{gap:4px}
+ .brand h1{font-size:18px}.actions .button [data-i]{display:none}#headline .badge{border:0;padding:0}
+ .tools .button,.tools button,.tools select{font-size:12px}.search input{padding-left:30px}}
+</style></head>
+<body>
+<header>
+<div class="brand">
+<svg width="30" height="32" viewBox="0 0 32 34" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" aria-hidden="true">
+<path d="M16 10v19M9 14h14M4 20c0 6 8 8 12 11 4-3 12-5 12-11m-27 4 3-5 5 3m14 0 5-3 3 5"/>
+<circle cx="16" cy="6" r="4"/></svg>
+<h1>anchor</h1></div>
+<span class="brand-sub">QEMU<span> / </span>TCG</span>
+<label class="run-label"><span data-i="layers"></span><select id="activeRun" aria-label="Текущий запуск" title="Текущий запуск"></select></label>
+<span id="status"></span>
+<div class="actions push">
+<label class="button" title="Открыть отчёты HTML или JSONL. Можно выбрать несколько файлов."><span data-i="folder"></span>Открыть<input class="file" id="compareFile" type="file" multiple accept=".html,.htm,.jsonl,.ndjson"></label>
+<details class="menu" id="exports">
+<summary class="button"><span data-i="save"></span>Экспорт<span data-i="down"></span></summary>
+<div class="pop">
+<h3 id="exportCount">События</h3>
+<button id="jsonExport">События <span>JSON</span></button>
+<button id="csvExport">Таблица <span>CSV</span></button>
+<button id="annoExport">IDA / Ghidra <span>JSON</span></button>
+<hr><button id="backup">Сохранить заметки и фильтры</button>
+<label class="button">Загрузить заметки и фильтры<input type="file" class="file" id="restoreSession" accept=".json"></label>
+</div></details>
+<button id="theme" class="icon" title="Сменить тему" aria-label="Сменить тему"><span data-i="sun"></span></button>
+</div>
+</header>
+<nav id="views" aria-label="Раздел отчёта">
+<button data-view="events" aria-current="page"><span data-i="list"></span>События <small id="navEvents"></small></button>
+<button data-view="groups"><span data-i="tree"></span>Сводка <small id="navGroups"></small></button>
+<button data-view="map"><span data-i="map"></span>Карта</button>
+<button data-view="changes"><span data-i="diff"></span>Изменения</button>
+<button data-view="compare"><span data-i="compare"></span>Сравнение <small id="navCompare"></small></button>
+<button data-view="profile"><span data-i="pulse"></span>Профиль</button>
+</nav>
+<div id="compare" class="row" hidden><span id="comparison"></span><select id="peer" class="push" aria-label="Второй запуск"></select><button class="small" id="swap" title="Поменять местами"><span data-i="swap"></span>Поменять</button><button class="small" id="removeCompare">Убрать из сравнения</button></div>
+<div id="notice" role="alert" hidden></div>
+<section id="timeline" aria-label="Шкала времени">
+<div class="time-info"><div class="row"><h3>Время</h3><button class="small push" id="unzoom" title="Сбросить выделенный интервал">Весь запуск</button></div>
+<div id="duration" class="mono"></div><div class="dim" id="timeHint">Тяни мышью, чтобы выделить интервал</div></div>
+<div id="track"><canvas id="ruler" tabindex="0" role="slider" aria-label="Переход по событиям" aria-valuemin="1" aria-valuemax="1" aria-valuenow="1"></canvas><div id="playhead"></div><div id="brush" hidden></div><output id="timeTip" hidden></output></div>
+</section>
+<main id="eventsPage">
+<aside>
+<div class="filters">
+<div class="row"><h3>Лента</h3><span class="mono dim" id="total"></span>
+<button class="small push" id="clear" title="Убрать все фильтры">Сбросить</button>
+<button id="savedToggle" class="icon small" title="Сохранённые фильтры" aria-label="Сохранённые фильтры" aria-expanded="false"><span data-i="filter"></span></button></div>
+<div id="saved" class="wide" hidden>
+<div class="row"><select id="presets" aria-label="Выбрать фильтр"></select><button id="deletePreset" class="small" title="Удалить фильтр" aria-label="Удалить фильтр"><span data-i="trash"></span></button></div>
+<div class="row"><input id="presetName" maxlength="60" placeholder="Название фильтра" aria-label="Название фильтра"><button id="savePreset" class="small">Сохранить</button></div>
+</div>
+<div class="search wide"><span data-i="search"></span><input type="search" id="query" placeholder="Адрес, правило, инструкция…" aria-label="Поиск по событиям"><kbd>/</kbd></div>
+<select id="module" aria-label="Модуль"></select><select id="thread" aria-label="Процесс и поток"></select>
+<div class="row wide kind-row"><select id="kind" aria-label="Тип события"><option value="">Все события</option><option value="hit">Якоря</option><option value="write">Записи</option><option value="read">Чтения</option><option value="error">Ошибки</option></select>
+<button id="marksOnly" title="Только закладки" aria-label="Только закладки" aria-pressed="false"><span data-i="mark"></span><span id="markCount">0</span></button></div>
+<div id="signals" class="wide" hidden>
+<select id="algorithm" aria-label="Алгоритм"></select><select id="confidence" aria-label="Уверенность"></select>
+</div>
+</div>
+<div id="list" aria-label="Лента событий"></div>
+<footer><span id="range"></span><button class="push" id="back" aria-label="Назад">←</button><button id="forward" aria-label="Вперёд">→</button></footer>
+</aside>
+<article id="details"><div id="focus">
+<div id="headline" class="row"></div><div class="row" id="meta"></div><div id="links" class="row"></div>
+<div id="notePanel" class="row" hidden><textarea rows="2" maxlength="4000" id="note" aria-label="Заметка" placeholder="Что важно в этом событии?"></textarea><button class="small" id="storeNote">Сохранить</button><button class="small" id="cancelNote">Отмена</button></div>
+<div id="reason"></div>
+<div id="tabs" class="tabs" role="tablist"></div>
+<div id="content"></div>
+<details id="stats" class="box pad"><summary>Статистика плагина</summary><pre></pre></details>
+</div></article>
+</main>
+<section id="workspace" hidden></section>
+<div id="toast" role="status" hidden></div>
+<noscript>Для просмотра отчёта включи JavaScript в браузере.</noscript>
+<script id="engine">
+'use strict';
+const tag = '<script type="application/json" data-anchor>';
+const maxImage = 512 * 1024 * 1024;
+const fileName = path => String(path || '').split('/').pop();
+const keyOf = h => [h.host_pid || 0, h.generation || 0, h.anchor, h.hit].join('/');
+const isFinding = h => h.event === 'crypto_match';
+const levels = {exact:'Точная инструкция', strong:'Сильное сходство', partial:'Частичное сходство', hint:'Общий признак'};
+const anchorName = h => isFinding(h) ? h.crypto.algorithm : h.name || '#' + h.anchor;
+const evidenceKey = (h, rip, bytes) => [h.host_pid || 0,h.cr3 || 0,rip,bytes].join('/');
+function validFinding(h) {
+  const x = h.crypto;
+  return !!x && typeof x === 'object' && typeof x.rule_id === 'string' && typeof x.reason === 'string' &&
+    typeof x.algorithm === 'string' && typeof x.confidence === 'string' && Object.hasOwn(levels,x.confidence) &&
+    Number.isSafeInteger(h.match) && h.match > 0 && Array.isArray(x.evidence) &&
+    x.evidence.length >= 1 && x.evidence.length <= 96 && x.evidence.every(v => v &&
+      typeof v.rip === 'string' && /^0x[0-9a-f]{1,16}$/i.test(v.rip) && typeof v.disas === 'string' &&
+      typeof v.bytes === 'string' && /^(?:[0-9a-f]{2}){1,16}$/i.test(v.bytes) &&
+      (v.rol == null || ([32,64].includes(v.bits) && Number.isInteger(v.rol) && v.rol>=0 && v.rol<v.bits))) &&
+    x.evidence[x.evidence.length-1].rip === h.rip;
+}
+const thread = h => (h.pid || h.host_pid || '—') + ' / ' + (h.tid || 'CPU ' + h.vcpu);
+const pc = h => h.module && h.rva ? h.module + '+' + h.rva : h.rip || h.pc || '—';
+const dumpList = h => !h ? [] : [
+  ...(h.dump_error || h.dump_va ? [['', h]] : []), ...Object.entries(h.dumps || {})
+];
+const dumpAt = (h, name) => name ?
+  (h?.dumps && Object.hasOwn(h.dumps,name) ? h.dumps[name] : undefined) :
+  (h && (h.dump_error || h.dump_va) ? h : undefined);
+const hex = n => n.toString(16).padStart(2, '0');
+const hexText = bytes => Array.from(bytes, hex).join('');
+const validSize = n => Number.isSafeInteger(n) && n >= 0 && n <= maxImage;
+function locationKey(h) {
+  if (isFinding(h)) return JSON.stringify(['crypto',h.crypto.rule_id,pc(h).toLowerCase()]);
+  return JSON.stringify([anchorName(h), h.access || 'hit', pc(h).toLowerCase()]);
+}
+function regValue(h, name) {
+  const value = h.regs && h.regs[name];
+  if (!h.module || !value) return value;
+  if (['rip','eip','ip'].includes(name) && h.rva) return pc(h).toLowerCase();
+  if (!/^0x[0-9a-f]{1,16}$/i.test(h.module_base) || !Number.isSafeInteger(h.module_size) || !/^0x[0-9a-f]{1,16}$/i.test(value)) return value;
+  const rva = BigInt(value) - BigInt(h.module_base);
+  return rva >= 0 && rva < h.module_size ? h.module.toLowerCase() + '+0x' + rva.toString(16) : value;
+}
+function availability(d) {
+  const m = d.page_map;
+  if (!m && d.zero_holes_count) return JSON.stringify([d.zero_holes,d.zero_holes_truncated]);
+  return !m || /^A+={0,2}$/.test(m.unreadable) ? '' : [m.first_offset,m.count,m.unreadable].join('/');
+}
+function differences(a, b) {
+  const changes = [];
+  if (!b) return ['нет пары'];
+  if (isFinding(a)) {
+    if (a.crypto.confidence !== b.crypto.confidence) changes.push('уверенность');
+    const bytes = x => x.crypto.evidence.map(v => v.bytes).join('/');
+    if (bytes(a) !== bytes(b)) changes.push('инструкции');
+    return changes;
+  }
+  if (a.access) {
+    for (const k of ['offset', 'size', 'value_hex', 'previous_hex']) {
+      if (a[k] !== b[k]) changes.push(k);
+    }
+  }
+  for (const k of new Set([...Object.keys(a.regs || {}), ...Object.keys(b.regs || {})])) {
+    if (regValue(a, k) !== regValue(b, k)) changes.push(k);
+  }
+  for (const field of ['values','saved']) {
+    const x = a[field] || {}, y = b[field] || {};
+    for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) {
+      if (x[k] !== y[k]) changes.push(field + '.' + k);
+    }
+  }
+  if (a.onchange !== b.onchange) changes.push('onchange');
+  const names = new Set([...dumpList(a), ...dumpList(b)].map(([name]) => name));
+  for (const name of names) {
+    const x = dumpAt(a, name), y = dumpAt(b, name);
+    if (!x || !y || x.dump_error !== y.dump_error || x.captured_len !== y.captured_len ||
+        (x.sha256 && y.sha256 ? x.sha256 !== y.sha256 : x.xxh64 !== y.xxh64) ||
+        availability(x) !== availability(y)) {
+      changes.push(name || 'дамп');
+    }
+  }
+  return changes;
+}
+function pairRuns(a, b) {
+  const buckets = new Map(), pairs = new Map(), used = new Set();
+  for (const h of b.rows) {
+    const k = locationKey(h);
+    if (!buckets.has(k)) buckets.set(k, {list: [], next: 0});
+    buckets.get(k).list.push(h);
+  }
+  for (const h of a.rows) {
+    const v = buckets.get(locationKey(h));
+    const other = v && v.list[v.next++];
+    if (other) used.add(other);
+    pairs.set(h, {other, changes: differences(h, other)});
+  }
+  return {pairs, extra: b.rows.filter(h => !used.has(h))};
+}
+class Run {
+  constructor() {
+    this.rows = []; this.files = new Map(); this.parts = new Map(); this.local = new Map();
+    this.byHit = new Map(); this.tails = new Map(); this.prev = new Map(); this.next = new Map();
+    this.exits = []; this.start = null; this.bad = 0;
+    this.findings = []; this.related = new Map();
+    this.blocks = []; this.edges = []; this.title = ''; this.marks = new Map();
+  }
+  add(row) {
+    if (!row || typeof row.event !== 'string') throw Error('Нет поля event');
+    if (row.event === 'snapshot_data') {
+      if (!this.parts.has(row.file)) this.parts.set(row.file, []);
+      this.parts.get(row.file).push(row);
+    } else if (row.event === 'plugin_start') {
+      if (!Number.isSafeInteger(row.ts)) throw Error('Нет времени начала');
+      this.start = row;
+    }
+    else if (row.event === 'plugin_exit') this.exits.push(row);
+    else if (row.event === 'exec_block' || row.event === 'exec_edge') {
+      const block = row.event === 'exec_block';
+      if (![row.visits,...(block ? [row.id] : [row.src,row.dst])].every(x => Number.isSafeInteger(x) && x >= 0) ||
+          !row.visits || (block && !validAddress(row.pc)) ||
+          [row.module,row.rva,row.symbol,row.cr3].some(x => x != null && typeof x !== 'string'))
+        throw Error('Повреждена карта');
+      (block ? this.blocks : this.edges).push(row);
+    }
+    else if (row.event === 'history_after') {
+      if (!Array.isArray(row.history_after)) throw Error('Нет блоков');
+      this.tails.set(keyOf(row), row);
+    }
+    else if (isFinding(row) || row.event === 'anchor_hit' || row.event === 'memory_access') {
+      if (!Number.isSafeInteger(row.ts) || typeof row.rip !== 'string' ||
+          (isFinding(row) ? !validFinding(row) : !Number.isSafeInteger(row.hit) || !Number.isSafeInteger(row.anchor)) ||
+          [row.name,row.module,row.rva,row.process,row.symbol].some(s => s != null && typeof s !== 'string') ||
+          dumpList(row).some(([, d]) => !d || typeof d !== 'object') ||
+          (row.history && !Array.isArray(row.history)) || (row.callstack && !Array.isArray(row.callstack))) {
+        throw Error('Неверное событие');
+      }
+      this.rows.push(row);
+      if (isFinding(row)) { this.findings.push(row); return; }
+      if (row.event === 'anchor_hit') this.byHit.set(keyOf(row), row);
+      for (const [, d] of dumpList(row)) {
+        if (!d || !d.dump_path) continue;
+        const name = fileName(d.dump_path);
+        this.files.set(name, this.files.has(name) ? null : d);
+      }
+    }
+  }
+  finish() {
+    this.rows.sort((a, b) => a.ts - b.ts || (a.anchor ?? -1) - (b.anchor ?? -1) ||
+      (a.hit || a.match) - (b.hit || b.match) || (a.watch_event || 0) - (b.watch_event || 0));
+    if (this.findings.length && this.byHit.size) {
+      // Only index instructions for which there is an actual anchor. Compare
+      // the instruction bytes too, since an address can be reused by new code.
+      const wanted = new Map();
+      for (const h of this.byHit.values()) if (h.insn_hex)
+        wanted.set(evidenceKey(h, h.rip, h.insn_hex), []);
+      for (const h of this.findings) for (const v of h.crypto.evidence) {
+        const links = wanted.get(evidenceKey(h,v.rip,v.bytes));
+        if (links) links.push(h);
+      }
+      for (const h of this.byHit.values()) {
+        const links = wanted.get(evidenceKey(h,h.rip,h.insn_hex));
+        if (links && links.length) this.related.set(h,links);
+      }
+    }
+    const last = new Map();
+    for (const h of this.rows) {
+      if (h.access || isFinding(h)) continue;
+      const k = [h.host_pid, h.generation, h.anchor, h.cr3, thread(h)].join('/');
+      if (last.has(k)) this.prev.set(h, last.get(k));
+      last.set(k, h);
+      const source = this.source(h);
+      if (source) this.next.set(source,h);
+    }
+    return this;
+  }
+  source(h) {
+    if (h.access) return this.byHit.get(keyOf(h));
+    if (!h.linked_hit) return;
+    return this.byHit.get(keyOf({host_pid:h.host_pid, generation:h.linked_generation,
+                                 anchor:h.linked_anchor, hit:h.linked_hit}));
+  }
+}
+function runReader(title) {
+  let run = new Run();
+  run.title = title;
+  const runs = [];
+  const finish = () => {
+    if (run.start || run.rows.length || run.blocks.length) runs.push(run.finish());
+  };
+  function add(record) {
+    try {
+      const row = typeof record === 'string' ? JSON.parse(record) : record;
+      if (row.event === 'run_boundary' || (row.event === 'plugin_start' && run.start)) {
+        finish(); run = new Run();
+        run.title = row.event === 'run_boundary' ? String(row.name || '').slice(0,200) : title;
+        if (row.event === 'run_boundary') return;
+      }
+      run.add(row);
+    } catch (_) { run.bad++; }
+  }
+  function write(text) {
+    for (const raw of text.split('\n')) {
+      const line = raw.trim();
+      if (line.startsWith(tag) && line.endsWith('<' + '/script>')) add(line.slice(tag.length,-9));
+      else if (line.startsWith('{"') || /^\{\s+"/.test(line)) add(line);
+    }
+  }
+  function end(requireData = true) {
+    finish();
+    if (requireData && !runs.length) throw Error('Выбери HTML или JSONL от Anchor');
+    return runs;
+  }
+  return {add,write,end};
+}
+function readRuns(records, title = '') {
+  const sink = runReader(title);
+  for (const record of records) sink.add(record);
+  return sink.end(false);
+}
+function parseRuns(text, title = '') {
+  const sink = runReader(title);
+  sink.write(text);
+  return sink.end();
+}
+async function readFileRuns(file, cancelled) {
+  const sink = runReader(file.name), reader = file.stream().getReader(), decoder = new TextDecoder();
+  let remainder = '', tick = Date.now();
+  try {
+    for (;;) {
+      if (cancelled()) return [];
+      const {value,done} = await reader.read();
+      if (done) break;
+      remainder += decoder.decode(value,{stream:true});
+      const end = remainder.lastIndexOf('\n')+1;
+      if (end) sink.write(remainder.slice(0,end));
+      remainder = remainder.slice(end);
+      if (remainder.length > 32*1024*1024) throw Error('Слишком длинная строка');
+      if (Date.now()-tick > 30) { await new Promise(resolve => setTimeout(resolve,0)); tick = Date.now(); }
+    }
+    sink.write(remainder + decoder.decode());
+    return sink.end();
+  } finally { await reader.cancel(); }
+}
+function parseRun(text) { return parseRuns(text)[0]; }
+function unreadable(d) {
+  const m = d.page_map;
+  if (!m) {
+    if (d.zero_holes_truncated) throw Error('Неполная карта пропусков. Включи page_map=1.');
+    if (!d.zero_holes_count) return () => false;
+    const gaps = d.zero_holes;
+    if (!Array.isArray(gaps) || gaps.length !== d.zero_holes_count ||
+        !gaps.every(r => r && validSize(r.off) && validSize(r.len) && r.off + r.len <= d.captured_len))
+      throw Error('Повреждён список пропусков');
+    return i => gaps.some(r => i >= r.off && i - r.off < r.len);
+  }
+  const bits = atob(m.unreadable);
+  if (m.page_size !== 4096 || !validSize(m.first_offset) || m.first_offset >= 4096 ||
+      !validSize(m.count) || m.count !== Math.ceil((m.first_offset + (d.req_len || d.captured_len)) / 4096) ||
+      bits.length !== Math.ceil(m.count / 8)) throw Error('Повреждена карта страниц');
+  return i => {
+    const page = Math.floor((m.first_offset + i) / 4096);
+    return !!(bits.charCodeAt(page >> 3) & (1 << (page & 7)));
+  };
+}
+async function payload(run, d) {
+  const name = fileName(d.dump_path), n = d.dumped_len;
+  if (!validSize(n) || n > d.captured_len) throw Error('Неверный размер ' + name);
+  const parts = run.parts.get(name);
+  if (parts || !n) {
+    const data = new Uint8Array(n);
+    let pos = 0;
+    for (const chunk of parts || []) {
+      if (chunk.offset !== pos || typeof chunk.data !== 'string' || chunk.data.length > 262144) {
+        throw Error('Неверный фрагмент ' + name);
+      }
+      const raw = atob(chunk.data);
+      if (!raw.length || pos + raw.length > n) throw Error('Лишние байты в ' + name);
+      for (let i = 0; i < raw.length; i++) data[pos++] = raw.charCodeAt(i);
+    }
+    if (pos !== n) throw Error('Неполный файл ' + name);
+    return data;
+  }
+  const plain = name.endsWith('.zst') && run.local.get(name.slice(0, -4));
+  const file = plain || run.local.get(name);
+  if (!file) throw Error('Добавь файл ' + name + ' через «Выбрать дампы»');
+  let stream = file.stream();
+  if (!plain && d.compression === 'zstd') {
+    try { stream = stream.pipeThrough(new DecompressionStream('zstd')); }
+    catch (_) { throw Error('Распакуй ' + name + ' и добавь файл без .zst'); }
+  }
+  const reader = stream.getReader(), data = new Uint8Array(n);
+  let pos = 0;
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    if (pos + value.length > n) { await reader.cancel(); throw Error('Файл длиннее ожидаемого'); }
+    data.set(value, pos); pos += value.length;
+  }
+  if (pos !== n) throw Error('Неполный файл ' + name);
+  return data;
+}
+async function restore(run, d, cached) {
+  if (!d || d.dump_error) throw Error(d && d.dump_error || 'Нет дампа');
+  const len = d.captured_len, chain = [], visited = new Set();
+  let bytes;
+  if (!len || !validSize(len)) throw Error('Неверный размер снимка');
+  for (let p = d; ; ) {
+    if (!p) throw Error('Не найдена база снимка');
+    if (visited.has(p)) throw Error('Цикл в цепочке снимков');
+    visited.add(p);
+    if (p.captured_len !== len) throw Error('Не совпадает размер базы');
+    if (cached && p === cached.dump) { bytes = chain.length ? cached.bytes.slice() : cached.bytes; break; }
+    if (p.dedup_of) { p = run.files.get(p.dedup_of); continue; }
+    if (!p.dump_path || run.files.get(fileName(p.dump_path)) !== p) throw Error('Неоднозначное имя дампа');
+    chain.push(p);
+    if (p.snapshot_kind !== 'delta') break;
+    p = run.files.get(p.base_path);
+  }
+  if (!bytes) {
+    const full = chain.pop();
+    if (full.dumped_len !== len) throw Error('Неверный размер полного снимка');
+    bytes = await payload(run, full);
+  }
+  while (chain.length) {
+    const part = chain.pop(), patch = await payload(run, part);
+    let pos = 0, end = 0;
+    if (!Array.isArray(part.changed_ranges)) throw Error('Нет индекса дельты');
+    for (const r of part.changed_ranges) {
+      if (!validSize(r.off) || !validSize(r.len) || !r.len || r.off < end ||
+          r.off + r.len > len || pos + r.len > patch.length) throw Error('Неверный диапазон дельты');
+      bytes.set(patch.subarray(pos, pos + r.len), r.off);
+      pos += r.len; end = r.off + r.len;
+    }
+    if (pos !== patch.length || pos !== part.changed_bytes) throw Error('Неверная длина дельты');
+  }
+  if (d.sha256) {
+    if (!globalThis.crypto || !crypto.subtle) throw Error('Открой отчёт локально для проверки SHA-256');
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    if (hexText(digest) !== d.sha256) throw Error('Не совпадает SHA-256 снимка');
+  }
+  return {bytes, hole:unreadable(d), dump:d};
+}
+
+// Expensive aggregation is performed on demand in the offline reader.
+const validAddress = x => typeof x === 'string' && /^0x[0-9a-f]{1,16}$/i.test(x);
+const addressOrder = (a,b) => a.length - b.length || a.localeCompare(b);
+const eventId = h => [h.host_pid || 0,h.ts,h.event,h.generation || 0,h.anchor,h.match || h.hit,h.watch_event,h.rip].join('/');
+const runId = r => [r.start?.ts || r.rows[0]?.ts,r.start?.pid,r.rows.length,r.blocks.length,r.rows.at(-1)?.ts].join('-');
+const spaceKey = h => [h.host_pid || 0,h.cr3 || '0x0'].join('/');
+const confidenceOrder = {strong:0,partial:1,exact:2,hint:3};
+function familySummary(rows) {
+  const rules = new Set(), widths = new Set();
+  let patterns = 0, instructions = 0, best = 'hint';
+  for (const {crypto:c} of rows) {
+    rules.add(c.rule_id);
+    if (confidenceOrder[c.confidence] < confidenceOrder[best]) best = c.confidence;
+    if (c.confidence === 'exact') instructions++;
+    if (['strong','partial'].includes(c.confidence)) patterns++;
+    for (const op of c.evidence) {
+      for (const m of op.disas.matchAll(/\b([xyz])mm\d+\b/gi))
+        widths.add(({x:128,y:256,z:512})[m[1].toLowerCase()]);
+    }
+  }
+  const first = rows.find(h => h.crypto.confidence === best) || rows[0];
+  const algorithm = first.crypto.algorithm;
+  const detail = patterns ? first.crypto.reason : instructions ?
+    (algorithm === 'AES' ? 'Инструкции AES встречаются и в других реализациях, включая SM4. Алгоритм функции не установлен.' :
+      'Совпали аппаратные инструкции. Семейство всей функции по ним не установлено.') :
+    'Общая операция встречается и в обычном коде. Для вывода о семействе данных недостаточно.';
+  return {algorithm,first,rows,rules:[...rules],widths:[...widths].sort((a,b) => a-b),
+    patterns,instructions,best,detail,verdict:patterns ? levels[best] : instructions ? 'Только ISA' : 'Общая операция'};
+}
+function groupFindings(rows) {
+  const groups = new Map();
+  for (const h of rows) {
+    if (!isFinding(h)) continue;
+    const module = h.module || 'Без модуля';
+    const key = JSON.stringify([spaceKey(h),module.toLowerCase(),h.module_base]);
+    if (!groups.has(key)) groups.set(key,{module,first:h,functions:new Map(),count:0});
+    const group = groups.get(key);
+    group.count++;
+    const addr = validAddress(h.rva) ? h.rva : h.rip;
+    // Without symbols, group by a labelled address range, never invent a function.
+    const region = '0x' + (BigInt(addr) & ~255n).toString(16);
+    const name = h.symbol || (h.rva ? 'RVA ' : '') + region + ' … +ff';
+    const fnKey = JSON.stringify([h.symbol || null,h.symbol ? h.symbol_start : region]);
+    if (!group.functions.has(fnKey)) group.functions.set(fnKey,{name,known:!!h.symbol,first:h,families:new Map(),count:0});
+    const fn = group.functions.get(fnKey);
+    fn.count++;
+    const family = h.crypto.algorithm;
+    if (!fn.families.has(family)) fn.families.set(family,[]);
+    fn.families.get(family).push(h);
+  }
+  const list = [...groups.values()].sort((a,b) => b.count - a.count);
+  for (const group of list) {
+    group.functions = [...group.functions.values()].sort((a,b) => b.count - a.count);
+    for (const fn of group.functions) fn.families = [...fn.families.values()].map(familySummary)
+      .sort((a,b) => confidenceOrder[a.best]-confidenceOrder[b.best] || b.rows.length-a.rows.length);
+  }
+  return list;
+}
+// Pair by visible location and occurrence, retaining events unique to any run.
+function compareMatrix(runs) {
+  const buckets = new Map(), rows = [];
+  for (const [index,run] of runs.entries()) {
+    const seen = new Map();
+    for (const h of run.rows) {
+      const key = locationKey(h), occurrence = seen.get(key) || 0;
+      seen.set(key,occurrence+1);
+      if (!buckets.has(key)) buckets.set(key,[]);
+      const bucket = buckets.get(key);
+      if (!bucket[occurrence]) {
+        const row = {first:h,occurrence,items:[],different:false};
+        bucket.push(row); rows.push(row);
+      }
+      const row = bucket[occurrence], changes = index ? differences(row.first,h) : [];
+      row.items[index] = {h,changes};
+      if (changes.length || !row.items[0]) row.different = true;
+    }
+  }
+  for (const row of rows) if (row.items.filter(Boolean).length < runs.length) row.different = true;
+  return rows;
+}
+function executionGraph(run) {
+  const nodes = new Map(), edges = new Map();
+  const add = (key,h,count) => {
+    if (!nodes.has(key)) nodes.set(key,{key,pc:h.pc,module:h.module,symbol:h.symbol,rva:h.rva,
+      host_pid:h.host_pid,cr3:h.cr3,visits:0,incoming:[],outgoing:[]});
+    const node = nodes.get(key);
+    node.visits += count;
+    return node;
+  };
+  const connect = (u,v,count) => {
+    if (!u || !v || spaceKey(u) !== spaceKey(v)) return;
+    const key = u.key+'>'+v.key;
+    if (!edges.has(key)) {
+      const edge = {src:u,dst:v,visits:0};
+      u.outgoing.push(edge); v.incoming.push(edge); edges.set(key,edge);
+    }
+    edges.get(key).visits += count;
+  };
+  const source = run.blocks.length || run.start?.exec_map ? 'blocks' : 'history';
+  if (source === 'blocks') {
+    const id = (h,n) => (h.host_pid || 0) + '/' + n;
+    for (const h of run.blocks) add(id(h,h.id),h,h.visits);
+    for (const h of run.edges) connect(nodes.get(id(h,h.src)),nodes.get(id(h,h.dst)),h.visits);
+  } else {
+    for (const h of run.rows) {
+      // Overlapping history windows are samples. Never join separate requests.
+      for (const path of [h.history,run.tails.get(keyOf(h))?.history_after]) {
+        let last;
+        for (const b of path || []) {
+          if (!b || !validAddress(b.pc)) { last = null; continue; }
+          const node = add(spaceKey(h)+'/'+b.pc,{...b,host_pid:h.host_pid,cr3:h.cr3},1);
+          connect(last,node,1); last = node;
+        }
+      }
+    }
+  }
+  const list = [...nodes.values()];
+  for (const node of list) {
+    node.incoming.sort((a,b) => b.visits-a.visits);
+    node.outgoing.sort((a,b) => b.visits-a.visits);
+  }
+  list.sort((a,b) => b.visits-a.visits || addressOrder(a.pc,b.pc));
+  return {nodes:list,edges:[...edges.values()],source};
+}
+function* memoryPairs(run, rows, others) {
+  if (others.length) {
+    for (const other of others) {
+      const {pairs} = pairRuns(run,other);
+      for (const h of rows) {
+        const before = pairs.get(h)?.other;
+        for (const [name,d] of dumpList(h)) {
+          const base = dumpAt(before,name);
+          if (base) yield {run,h,d,name,other,before,base};
+        }
+      }
+    }
+    return;
+  }
+  const last = new Map();
+  for (const h of rows) for (const [name,d] of dumpList(h)) {
+    const key = JSON.stringify([spaceKey(h),h.generation,h.anchor,h.pid,h.tid || 'cpu'+h.vcpu,name,d.dump_va]);
+    const before = last.get(key);
+    if (before) yield {run,h,d,name,other:run,before,base:dumpAt(before,name)};
+    if (!d.dump_error) last.set(key,h);
+  }
+}
+// Yield to the event loop on large buffers. An unavailable byte is not a zero.
+async function scanChanges(tasks, {limit = 2000, budget = 256*1024*1024, progress = () => {}, cancelled = () => false} = {}) {
+  const result = {ranges:[],count:0,changed:0,availability:0,compared:0,skipped:0,errors:[],bytes:0,limited:false};
+  const heap = result.ranges;
+  const better = (x,y) => x.length > y.length || (x.length === y.length && x.order < y.order);
+  function offer(pair,kind,start,end) {
+    const length = end - start, order = ++result.count;
+    if (kind === 'availability') result.availability += length;
+    else result.changed += length;
+    if (heap.length >= limit && length <= heap[0].length) return;
+    const item = {pair,kind,start,length,order};
+    if (heap.length < limit) {
+      let i = heap.length;
+      while (i > 0) {
+        const p = (i-1)>>1;
+        if (!better(heap[p],item)) break;
+        heap[i] = heap[p]; i = p;
+      }
+      heap[i] = item;
+    } else {
+      let i = 0;
+      for (;;) {
+        let c = 2*i+1;
+        if (c >= heap.length) break;
+        if (c+1 < heap.length && better(heap[c],heap[c+1])) c++;
+        if (!better(item,heap[c])) break;
+        heap[i] = heap[c]; i = c;
+      }
+      heap[i] = item;
+    }
+  }
+  // Interleaved main/auxiliary dumps often share long, independent delta
+  // chains. Keep their most recent bases within a fixed byte budget.
+  const recent = new Map();
+  let retained = 0, lastYield = 0;
+  function remember(image) {
+    const n = image.bytes.byteLength;
+    if (n > 64*1024*1024 || recent.has(image.dump)) return;
+    while (recent.size >= 4 || retained+n > 64*1024*1024) {
+      const oldest = recent.keys().next().value;
+      retained -= recent.get(oldest).bytes.byteLength;
+      recent.delete(oldest);
+    }
+    recent.set(image.dump,image); retained += n;
+  }
+  async function pause() {
+    progress(result);
+    await new Promise(resolve => setTimeout(resolve,0));
+    lastYield = Date.now();
+    if (cancelled()) throw Error('Поиск остановлен');
+  }
+  for (const pair of tasks) {
+    if (Date.now() - lastYield > 25) await pause();
+    const {d,base,run,other} = pair;
+    const len = Math.max(d.captured_len || 0,base.captured_len || 0);
+    if (len + result.bytes > budget) { result.limited = true; break; }
+    result.bytes += len;
+    let a,b;
+    try {
+      a = recent.get(base) || await restore(other,base);
+      b = await restore(run,d,run === other ? a : null);
+      remember(b);
+    } catch (error) {
+      result.skipped++;
+      if (result.errors.length < 3) result.errors.push(error.message);
+      continue;
+    }
+    result.compared++;
+    let kind = '', start = 0;
+    for (let i=0; i<len; i++) {
+      if ((i & 0x7ffff) === 0 && Date.now() - lastYield > 25) await pause();
+      const old = i < a.bytes.length, current = i < b.bytes.length;
+      const x = old && a.hole(i), y = current && b.hole(i);
+      const next = x || y ? (x === y ? '' : 'availability') :
+        !old ? 'added' : !current ? 'removed' : a.bytes[i] !== b.bytes[i] ? 'changed' : '';
+      if (next !== kind) {
+        if (kind) offer(pair,kind,start,i);
+        kind = next; start = i;
+      }
+    }
+    if (kind) offer(pair,kind,start,len);
+  }
+  heap.sort((a,b) => b.length-a.length || a.order-b.order);
+  return result;
+}
+function csvEvents(rows, marks) {
+  const cell = v => {
+    const s = String(v ?? '');
+    return '"' + (/^[\s\u0000-\u001f]*[=+@-]/.test(s) ? "'" : '') + s.replaceAll('"','""') + '"';
+  };
+  const keys = ['ts','event','rip','module','rva','symbol','vcpu','pid','tid','name','rule_id','confidence','reason','note'];
+  return [keys.join(','),...rows.map(h => [h.ts,h.event,h.rip,h.module,h.rva,h.symbol,h.vcpu,h.pid,h.tid,
+    anchorName(h),h.crypto?.rule_id,h.crypto?.confidence,h.crypto?.reason,marks.get(eventId(h))].map(cell).join(','))].join('\r\n')+'\r\n';
+}
+function annotations(rows, marks) {
+  const seen = new Set(), items = [];
+  for (const h of rows) {
+    if (!validAddress(h.rip)) continue;
+    const note = marks.get(eventId(h)), c = isFinding(h) && h.crypto;
+    const text = c ? [c.rule_id,c.algorithm,levels[c.confidence],c.reason] : [anchorName(h),h.access,h.disas];
+    if (note) text.push(note);
+    const item = {module:h.module || null,rva:validAddress(h.rva) ? h.rva : null,va:h.rip,
+      comment:text.filter(Boolean).join(' · ').slice(0,2000)};
+    const key = JSON.stringify(item);
+    if (!seen.has(key)) { seen.add(key); items.push(item); }
+  }
+  return {format:'anchor.annotations',version:1,items};
+}
+</script>
+<script id="viewer">
+'use strict';
+document.addEventListener('DOMContentLoaded', () => {
+  const $ = id => document.getElementById(id);
+  const el = (tagName, cls, value) => {
+    const item = document.createElement(tagName);
+    if (cls) item.className = cls;
+    if (value !== undefined) item.textContent = value;
+    return item;
+  };
+  const button = (text, fn, cls) => {
+    const b = el('button', cls, text);
+    b.onclick = fn;
+    return b;
+  };
+  const fmt = n => Number(n).toLocaleString('ru-RU');
+  const label = h => anchorName(h) + ' · ' + (isFinding(h) ? h.match : h.hit);
+  const type = h => isFinding(h) ? 'Криптография' : h.access === 'write' ? 'Запись' : h.access ? 'Чтение' : 'Якорь';
+  const hasError = h => h.watch_error || h.link_error || dumpList(h).some(([, d]) => d.dump_error);
+  const paths = {
+    layers:'M2 7l10-5 10 5-10 5z M2 12l10 5 10-5M2 17l10 5 10-5',
+    folder:'M2 6a2 2 0 012-2h6l2 3h8a2 2 0 012 2v10H2zM2 11h20',
+    save:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+    down:'M6 9l6 6 6-6',sun:'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1M17 12a5 5 0 11-10 0 5 5 0 0110 0',
+    list:'M8 5h13M8 12h13M8 19h13M3 5h.2M3 12h.2M3 19h.2',
+    tree:'M3 3h6v5H3zM14 9h7v5h-7zM14 17h7v5h-7zM6 8v11h8M6 11h8',
+    map:'M3 3h6v6H3zM15 15h6v6h-6zM3 15h6v6H3zM9 6h9v9M6 9v6M9 18h6',
+    diff:'M3 6h8m-4-4v8m5 7h9M4 21L20 3',
+    compare:'M9 4H3v16h6zM21 4h-6v16h6z',
+    pulse:'M1 12h5l4-9 4 18 4-9h5',swap:'M3 7h17l-4-4M21 17H4l4 4',
+    filter:'M3 6h4m4 0h10M3 17h10m4 0h4M7 3v6h4V3zM13 14v6h4v-6z',
+    mark:'M6 3h12v18l-6-4-6 4z',note:'M14 4H4v16h16V10m-11 5 1-4 9-9 3 3-9 9z',
+    search:'M18 10a8 8 0 11-16 0 8 8 0 0116 0m-2 6 6 6',
+    trash:'M3 6h18M6 6l1 15h10l1-15M9 6V3h6v3m-5 4v7m4-7v7',
+    close:'M5 5l14 14M5 19L19 5',back:'M20 12H4m7-7-7 7 7 7',next:'M4 12h16m-7-7 7 7-7 7'
+  };
+  function icon(name, size = 16) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    const p = document.createElementNS(svg.namespaceURI,'path');
+    for (const [k,v] of Object.entries({width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',
+      'stroke-width':1.7,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'})) svg.setAttribute(k,v);
+    p.setAttribute('d',paths[name]); svg.append(p); return svg;
+  }
+  for (const s of document.querySelectorAll('[data-i]')) s.append(icon(s.dataset.i));
+  const iconButton = (name,title,fn) => {
+    const b = button('',fn,'icon');
+    b.title = title; b.setAttribute('aria-label',title);
+    const wrap = el('span'); wrap.dataset.i = name; wrap.append(icon(name)); b.append(wrap); return b;
+  };
+  let toastTimer;
+  function toast(msg) {
+    clearTimeout(toastTimer);
+    $('toast').textContent = msg; $('toast').hidden = false;
+    toastTimer = setTimeout(() => { $('toast').hidden = true; },3200);
+  }
+  const info = s => { $('notice').textContent = s; $('notice').hidden = !s; };
+  const filterIds = ['query','kind','thread','module','algorithm','confidence'];
+  function loadSaved(key,fallback) {
+    try { return JSON.parse(localStorage.getItem('anchor.2.'+key)) ?? fallback; } catch (_) { return fallback; }
+  }
+  function persist(key,value) {
+    try { localStorage.setItem('anchor.2.'+key,JSON.stringify(value)); return true; }
+    catch (_) { toast('Браузер не сохранил данные. Скачай заметки через «Экспорт».'); return false; }
+  }
+  function readMarks(run,list,merge = false) {
+    if (!Array.isArray(list)) return;
+    const valid = new Set(run.rows.map(eventId));
+    if (!merge) run.marks.clear();
+    for (const entry of list) {
+      if (Array.isArray(entry) && valid.has(entry[0]) && typeof entry[1] === 'string')
+        run.marks.set(entry[0],entry[1].slice(0,4000));
+    }
+  }
+  function initRun(run) {
+    const list = loadSaved('m.'+runId(run),[]);
+    if (list.length) readMarks(run,list);
+    return run;
+  }
+  function* embedded() {
+    for (const s of document.querySelectorAll('script[data-anchor]')) { yield s.textContent; s.remove(); }
+  }
+  const runs = readRuns(embedded()).map(initRun);
+  let active = runs[0] || new Run().finish(), second = runs[1] || null, comparison, selected, matched, filtered = [], page = 0;
+  let tab = '', stream = '', rendering = 0, importId = 0, view = 'events', pageToken = 0;
+  let timeRange = null, onlyMarks = false, focusOffset = null, manualReference = null, mapSelection;
+  let presets = loadSaved('presets',[]);
+  if (!Array.isArray(presets)) presets = [];
+  const pageSize = 100;
+  const firstTime = () => active.start?.ts ?? active.rows[0]?.ts ?? 0;
+  const now = h => ' +' + ((h.ts - firstTime()) / 1000).toFixed(3) + ' мс';
+  const letter = r => { const i = runs.indexOf(r); return i < 26 ? String.fromCharCode(65+i) : String(i+1); };
+  const runTitle = r => r.title || (r.start?.ts ? new Date(r.start.ts / 1000).toLocaleTimeString('ru-RU') : 'Запуск');
+  const fullTitle = r => letter(r) + '  ·  ' + runTitle(r);
+  if (loadSaved('theme','night') === 'day') document.documentElement.dataset.theme = 'day';
+  function runMenus() {
+    $('activeRun').replaceChildren(); $('peer').replaceChildren();
+    for (const [index,r] of runs.entries()) {
+      $('activeRun').add(new Option(fullTitle(r),index,false,r === active));
+      if (r !== active) $('peer').add(new Option(fullTitle(r),index,false,r === second));
+    }
+    if (!runs.length) $('activeRun').add(new Option('Нет отчёта',''));
+    $('activeRun').disabled = runs.length < 2;
+    $('navCompare').textContent = runs.length > 1 ? runs.length : '';
+    $('navEvents').textContent = fmt(active.rows.length);
+    $('navGroups').textContent = fmt(active.findings.length);
+    $('timeline').hidden = !active.rows.length || view !== 'events';
+  }
+  function setPair(a,b,preferred) {
+    active = a; second = b !== a ? b : null;
+    mapSelection = null; manualReference = null; focusOffset = null;
+    load(preferred); showView(view);
+  }
+  function saveMarks() {
+    persist('m.'+runId(active),[...active.marks]);
+    for (const run of runs) if (run !== active && runId(run) === runId(active)) run.marks = new Map(active.marks);
+  }
+  function markEvent(h,note) {
+    const id = eventId(h);
+    if (note != null) active.marks.set(id,note);
+    else if (!active.marks.has(id)) active.marks.set(id,'');
+    else if (active.marks.get(id)) {
+      $('notePanel').hidden = false; $('note').focus();
+      toast('Сотри заметку и сохрани её, чтобы убрать закладку.');
+      return;
+    } else active.marks.delete(id);
+    saveMarks();
+    filter(h);
+  }
+  function resetMarkUI() {
+    $('markCount').textContent = fmt(active.marks.size);
+    $('marksOnly').setAttribute('aria-pressed',String(onlyMarks));
+    $('notePanel').hidden = true;
+  }
+  function updatePresets() {
+    $('presets').replaceChildren(new Option('Выбрать фильтр',''));
+    presets = presets.filter(p => p && typeof p.name === 'string' && p.values && typeof p.values === 'object').slice(0,150);
+    presets.forEach((p,i) => $('presets').add(new Option(p.name,i)));
+  }
+  function filterState() {
+    return {values:Object.fromEntries(filterIds.map(id => [id,$(id).value])),onlyMarks,
+      range:timeRange ? timeRange.map(t => t-firstTime()) : null};
+  }
+  function applyPreset(p) {
+    for (const id of filterIds) $(id).value = String(p.values[id] || '');
+    onlyMarks = p.onlyMarks === true;
+    timeRange = Array.isArray(p.range) && p.range.length === 2 && p.range.every(Number.isSafeInteger) ?
+      p.range.map(n => n+firstTime()) : null;
+    filter(selected);
+  }
+  function download(name,data,type = 'application/json') {
+    const link = el('a');
+    link.href = URL.createObjectURL(new Blob([data],{type})); link.download = name;
+    link.click(); setTimeout(() => URL.revokeObjectURL(link.href),30000);
+    $('exports').open = false;
+  }
+  const colors = key => getComputedStyle(document.documentElement).getPropertyValue('--'+key).trim();
+  const elapsed = us => us >= 1000000 ? (us/1000000).toFixed(3)+' с' : us >= 1000 ? (us/1000).toFixed(3)+' мс' : Math.round(us)+' мкс';
+  function canvasContext(canvas) {
+    const {width:w,height:h} = canvas.getBoundingClientRect();
+    const scale = Math.min(3,window.devicePixelRatio || 1);
+    canvas.width = Math.round(w*scale); canvas.height = Math.round(h*scale);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(scale,scale);
+    return {ctx,w,h};
+  }
+  let drag = null, clockStart = 0, clockSpan = 1;
+  const fraction = t => Math.max(0,Math.min(1,(t-clockStart)/clockSpan));
+  function brush(a,b) {
+    const mark = $('brush');
+    mark.hidden = a == null;
+    if (mark.hidden) return;
+    mark.style.left = 100*Math.min(a,b)+'%'; mark.style.width = 100*Math.abs(b-a)+'%';
+  }
+  function positionCursor() {
+    $('playhead').hidden = !selected;
+    if (selected) {
+      $('playhead').style.left = (100*fraction(selected.ts))+'%';
+      const n = Math.max(0,filtered.indexOf(selected));
+      $('ruler').setAttribute('aria-valuenow',String(n+1));
+      $('ruler').setAttribute('aria-valuetext',now(selected));
+    }
+  }
+  function drawTime() {
+    if ($('timeline').hidden || !active.rows.length) return;
+    const {ctx,w,h} = canvasContext($('ruler'));
+    if (!w) return;
+    const rows = active.rows, a = rows[0].ts, b = rows.at(-1).ts;
+    clockStart = a === b ? a-1 : a; clockSpan = a === b ? 2 : b-a;
+    $('unzoom').disabled = !timeRange;
+    $('duration').textContent = timeRange ? elapsed(timeRange[0]-firstTime())+' – '+elapsed(timeRange[1]-firstTime()) : elapsed(b-a);
+    $('timeHint').textContent = timeRange ? 'Выделено '+elapsed(timeRange[1]-timeRange[0]) : 'Тяни мышью, чтобы выделить интервал';
+    $('ruler').setAttribute('aria-valuemax',String(Math.max(1,filtered.length)));
+    const ticks = Math.max(2,Math.floor(w/115));
+    ctx.font = '11px '+colors('mono');
+    for (let i=0; i<=ticks*5; i++) {
+      const t = i/(ticks*5), major = i%5 === 0;
+      const x = Math.min(Math.floor(t*w),Math.ceil(w)-1);
+      ctx.fillStyle = colors(major ? 'line' : 'edge');
+      ctx.fillRect(x,22,1,major ? h-30 : 4);
+      if (major) {
+        ctx.fillStyle = colors('dim'); ctx.textAlign = !i ? 'left' : i === ticks*5 ? 'right' : 'center';
+        ctx.fillText('+'+elapsed(a-firstTime()+(b-a)*t),x,15);
+      }
+    }
+    const n = Math.max(1,Math.floor(w/4)), bins = new Uint32Array(4*n), counts = new Uint32Array(n);
+    let peak = 1;
+    for (const row of rows) {
+      const j = Math.min(n-1,Math.floor(fraction(row.ts)*n));
+      peak = Math.max(peak,++counts[j]);
+      bins[4*j+(isFinding(row) ? 1 : row.access === 'write' ? 2 : row.access ? 3 : 0)]++;
+    }
+    const tones = ['mint','blue','amber','dim'].map(colors);
+    ctx.fillStyle = colors('edge'); ctx.fillRect(0,h-8,w,1);
+    for (let j=0; j<n; j++) if (counts[j]) {
+      const height = 6+(h-47)*Math.log1p(counts[j])/Math.log1p(peak);
+      let bottom = h-9;
+      for (let k=0; k<4; k++) if (bins[4*j+k]) {
+        const part = height * bins[4*j+k]/counts[j];
+        ctx.fillStyle = tones[k]; ctx.fillRect(Math.floor(j*w/n),bottom-part,Math.max(1,w/n-1.6),part);
+        bottom -= part;
+      }
+    }
+    if (timeRange) brush(...timeRange.map(fraction)); else brush(null);
+    positionCursor();
+  }
+  const pointer = e => {
+    const box = $('ruler').getBoundingClientRect();
+    return Math.max(0,Math.min(1,(e.clientX-box.left)/box.width));
+  };
+  function nearest(t) {
+    const rows = active.rows;
+    let lo = 0, hi = rows.length-1;
+    while (lo < hi) {
+      const mid = (hi+lo)>>1;
+      if (rows[mid].ts < t) lo = mid+1; else hi = mid;
+    }
+    return lo && t-rows[lo-1].ts < rows[lo].ts-t ? rows[lo-1] : rows[lo];
+  }
+  $('ruler').onpointerdown = e => {
+    if (e.button !== 0) return;
+    $('ruler').setPointerCapture(e.pointerId); drag = pointer(e);
+  };
+  $('ruler').onpointermove = e => {
+    const f = pointer(e), t = clockStart + f*clockSpan;
+    if (drag != null) brush(drag,f);
+    const tip = $('timeTip'), h = nearest(t);
+    tip.hidden = false;
+    tip.textContent = drag != null ? elapsed(Math.abs(f-drag)*clockSpan) : now(h)+'  ·  '+label(h);
+    tip.style.left = Math.max(0,Math.min(f*$('ruler').clientWidth+8,$('ruler').clientWidth-tip.offsetWidth))+'px';
+  };
+  $('ruler').onpointerup = e => {
+    if (drag == null) return;
+    const from = drag, f = pointer(e);
+    drag = null; $('timeTip').hidden = true;
+    if (Math.abs(f-from)*$('ruler').clientWidth < 4) {
+      jump(nearest(clockStart+f*clockSpan)); drawTime();
+    } else {
+      timeRange = [Math.floor(clockStart+Math.min(from,f)*clockSpan),Math.ceil(clockStart+Math.max(from,f)*clockSpan)];
+      filter(selected);
+    }
+  };
+  $('ruler').onpointercancel = () => { drag = null; $('timeTip').hidden = true; drawTime(); };
+  $('ruler').onpointerleave = () => { $('timeTip').hidden = true; };
+  $('ruler').onkeydown = e => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const h = filtered[filtered.indexOf(selected)+(e.key === 'ArrowLeft' ? -1 : 1)];
+      if (h) jump(h);
+    }
+  };
+  $('unzoom').onclick = () => { timeRange = null; filter(selected); };
+  new ResizeObserver(drawTime).observe($('track'));
+  function populate(id, title, values) {
+    const select = $(id);
+    select.replaceChildren(new Option(title, ''));
+    const counts = new Map();
+    for (const s of values) if (s) counts.set(s, (counts.get(s) || 0) + 1);
+    for (const [s, n] of counts) select.add(new Option(s + ' (' + n + ')', s));
+    select.disabled = !counts.size;
+  }
+  function load(preferred) {
+    runMenus();
+    comparison = second ? pairRuns(active, second) : null;
+    $('compare').hidden = !comparison;
+    $('status').textContent = [active.byHit.size && fmt(active.byHit.size)+' якор.',
+      active.findings.length && fmt(active.findings.length)+' совп.',active.blocks.length && fmt(active.blocks.length)+' блок.'].filter(Boolean).join('  ·  ');
+    $('status').title = active.start ? new Date(active.start.ts / 1000).toLocaleString('ru-RU') : '';
+    if (comparison) {
+      const pairs = [...comparison.pairs.values()];
+      $('comparison').textContent = letter(active)+' ↔ '+letter(second) +
+        '  ·  с отличиями ' + fmt(pairs.filter(x => x.other && x.changes.length).length) +
+        '  ·  без пары здесь ' + fmt(pairs.filter(x => !x.other).length) + '  ·  там ' + fmt(comparison.extra.length);
+    }
+    $('kind').querySelectorAll('[data-compare], [data-finding]').forEach(x => x.remove());
+    const findings = active.findings;
+    $('signals').hidden = !findings.length;
+    if (findings.length) {
+      const option = new Option('Криптография (' + fmt(findings.length) + ')','crypto');
+      option.dataset.finding = '1';
+      $('kind').add(option,1);
+      populate('algorithm','Все алгоритмы',findings.map(h => h.crypto.algorithm));
+      populate('confidence','Все уровни',findings.map(h => levels[h.crypto.confidence]));
+    }
+    if (second) for (const [k,v] of [['diff','Есть отличия'], ['missing','Нет пары']]) {
+      const option = new Option(v, k); option.dataset.compare = '1'; $('kind').add(option);
+    }
+    populate('module', 'Все модули', active.rows.map(h => h.module));
+    populate('thread', 'Все потоки', active.rows.map(thread));
+    $('stats').querySelector('pre').textContent = JSON.stringify([active.start, ...active.exits].filter(Boolean), null, 2);
+    $('stats').hidden = !active.start && !active.exits.length;
+    const bad = active.bad + (second ? second.bad : 0);
+    const warnings = [];
+    if (bad) warnings.push('Не удалось прочитать записей ' + bad + '.');
+    if (active.exits.some(x => x.crypto_limit_reached)) warnings.push('Достигнут лимит находок crypto_limit.');
+    if (active.exits.some(x => x.crypto_site_overflow)) warnings.push('Часть кода не проверена из-за лимита мест наблюдения.');
+    if (active.start?.exec_map && !active.exits.length)
+      warnings.push('В журнале нет plugin_exit. Карта публикуется при штатном завершении QEMU.');
+    if (active.exits.some(x => x.map_missed || x.map_edges_missed))
+      warnings.push('Карта неполная. Пропущены блоки или переходы. Проверь map_limit и map_edge_limit.');
+    info(warnings.join(' '));
+    clear(preferred);
+  }
+  function clear(preferred) {
+    for (const id of filterIds) $(id).value = '';
+    timeRange = null; onlyMarks = false; $('presets').value = '';
+    filter(preferred);
+  }
+  function filter(preferred) {
+    const q = $('query').value.toLowerCase().trim(), m = $('module').value, t = $('thread').value, k = $('kind').value;
+    const alg = $('algorithm').value, grade = $('confidence').value;
+    resetMarkUI();
+    filtered = active.rows.filter(h => {
+      if (timeRange && (h.ts < timeRange[0] || h.ts > timeRange[1])) return false;
+      if (onlyMarks && !active.marks.has(eventId(h))) return false;
+      const c = isFinding(h) && h.crypto;
+      if ((alg && (!c || alg !== c.algorithm)) || (grade && (!c || grade !== levels[c.confidence]))) return false;
+      if ((m && h.module !== m) || (t && thread(h) !== t)) return false;
+      if (k === 'error') { if (!hasError(h)) return false; }
+      else if (k === 'diff' || k === 'missing') {
+        const pair = comparison.pairs.get(h);
+        if (k === 'diff' ? !pair.other || !pair.changes.length : pair.other) return false;
+      } else if (k && k !== (c ? 'crypto' : h.access || 'hit')) return false;
+      if (q && c && ([c.rule_id,c.algorithm,c.reason,levels[c.confidence]].join(' ').toLowerCase().includes(q) ||
+          c.evidence.some(v => [v.rip,v.disas,v.bytes].join(' ').toLowerCase().includes(q)))) return true;
+      return !q || [anchorName(h), h.rip, pc(h), h.process, h.disas, h.symbol, h.access_va, h.dump_va,
+        h.value_hex, h.pid, h.tid, h.hit, active.marks.get(eventId(h)), ...dumpList(h).map(([name]) => name)].join(' ').toLowerCase().includes(q);
+    });
+    const h = filtered.includes(preferred) ? preferred : filtered[0];
+    page = Math.max(0, Math.floor(filtered.indexOf(h) / pageSize));
+    list(h);
+    drawTime();
+  }
+  function list(h) {
+    $('list').replaceChildren(); $('list').scrollTop = 0;
+    const start = page * pageSize, end = Math.min(filtered.length, start + pageSize);
+    $('total').textContent = fmt(filtered.length) + ' / ' + fmt(active.rows.length);
+    $('range').textContent = filtered.length ? fmt(start + 1) + '–' + fmt(end) + ' из ' + fmt(filtered.length) : 'Нет событий';
+    $('back').disabled = page === 0;
+    $('forward').disabled = end === filtered.length;
+    for (const row of filtered.slice(start, end)) {
+      const b = button('', () => select(row), 'item');
+      b.dataset.index = String($('list').childElementCount + start);
+      const n = el('span', 'name');
+      const color = hasError(row) ? 'err' : isFinding(row) ? 'grade' : row.access === 'write' ? 'warn' : row.access ? 'blue' : 'mint';
+      n.append(el('span', 'dot ' + color), el('span', 'cut', row.access ? type(row) + ' +' + row.offset : label(row)));
+      if (active.marks.has(eventId(row))) {
+        const flag = el('span','marked'); flag.append(icon('mark',12)); n.append(flag);
+        b.title = active.marks.get(eventId(row));
+      }
+      const pair = comparison && comparison.pairs.get(row);
+      const flag = pair && pair.changes.length ? (pair.other ? ' ≠' : ' ∅') : '';
+      b.append(n, el('span', 'n', now(row) + flag), el('span', 'addr cut', pc(row)),
+               el('code', '', row.tid ? 'TID ' + row.tid : 'CPU ' + row.vcpu));
+      if (isFinding(row)) {
+        const c = row.crypto;
+        b.classList.add('finding',c.confidence);
+        b.append(el('span','rule cut',c.rule_id),el('span','level grade',levels[c.confidence]));
+        b.title = c.reason;
+      }
+      $('list').append(b);
+    }
+    select(h || filtered[start]);
+  }
+  function jump(h) {
+    const idx = filtered.indexOf(h);
+    if (idx < 0) return clear(h);
+    if (Math.floor(idx / pageSize) !== page) { page = Math.floor(idx / pageSize); list(h); }
+    else select(h);
+  }
+  function select(h) {
+    selected = h;
+    if (manualReference?.item !== h) manualReference = null;
+    if (focusOffset?.item !== h) focusOffset = null;
+    $('notePanel').hidden = true; positionCursor();
+    const pair = h && comparison && comparison.pairs.get(h);
+    matched = pair ? pair.other : active.prev.get(h);
+    for (const b of $('list').children) {
+      const chosen = filtered[Number(b.dataset.index)] === h;
+      b.setAttribute('aria-current', chosen);
+      if (chosen) {
+        const list = $('list'), r = b.getBoundingClientRect(), l = list.getBoundingClientRect();
+        if (r.bottom > l.bottom) list.scrollTop += r.bottom - l.bottom;
+        if (r.top < l.top) list.scrollTop -= l.top - r.top;
+      }
+    }
+    $('details').scrollTop = 0;
+    for (const id of ['headline', 'meta', 'links', 'reason', 'tabs', 'content']) $(id).replaceChildren();
+    rendering++;
+    if (!h) {
+      if (!runs.length) {
+        const box = el('div','empty');
+        box.append(el('h2','','Открыть трассу QEMU'),el('p','dim','Перетащи сюда отчёт Anchor или лог JSONL. Для сравнения выбери несколько файлов сразу.'),
+          button('Выбрать файлы',() => $('compareFile').click(),'primary'));
+        $('content').append(box); return;
+      }
+      if (!active.rows.length && active.blocks.length) {
+        $('content').append(el('p','hint','В этом запуске записана только карта выполнения.'),
+          button('К карте',() => showView('map'))); return;
+      }
+      $('content').append(el('div', 'box hint', active.rows.length ? 'По этим фильтрам событий нет.' :
+        active.start && active.start.crypto ? 'Совпадений нет. Проверь фильтры, уровень crypto_min и доступность инструкций.' :
+        'Якоря не сработали. Счётчики по каждому якорю есть в статистике плагина.'));
+      return;
+    }
+    const c = isFinding(h) && h.crypto;
+    $('headline').append(el('h2','',c ? c.algorithm : pc(h)),
+      el('span','badge',c ? (c.confidence === 'exact' ? 'Инструкция' : c.confidence === 'hint' ? 'Операция' : 'Гипотеза') +
+        ' · ' + h.match : type(h) + ' · ' + label(h)),el('span','push dim mono',now(h)));
+    const marked = active.marks.has(eventId(h)), note = active.marks.get(eventId(h)) || '';
+    const bookmark = iconButton('mark','Закладка · B',() => markEvent(h));
+    bookmark.id = 'bookmark'; bookmark.setAttribute('aria-pressed',String(marked));
+    const showNote = () => {
+      $('notePanel').hidden = !$('notePanel').hidden; $('note').value = note;
+      if (!$('notePanel').hidden) $('note').focus();
+    };
+    const annotate = iconButton('note','Заметка',showNote); annotate.id = 'annotate';
+    $('headline').append(bookmark,annotate);
+    if (note) $('links').append(button(note,showNote,'link warn'));
+    if (c) {
+      const panel = $('reason'), bar = el('div','row');
+      panel.className = 'finding ' + c.confidence;
+      bar.append(el('code','rule',c.rule_id), el('span','grade',levels[c.confidence]));
+      panel.append(bar,el('p','',c.reason));
+      if (c.stack_flow) panel.append(el('p','dim','Связь между операциями прослежена через локальную ячейку стека. Содержимое стека для этого не читалось.'));
+      if (c.confidence === 'exact') panel.append(el('p','dim',familySummary([h]).detail));
+    }
+    const fields = [h.process, c && pc(h), h.module && h.rip, !c && h.disas, h.symbol, 'CPU ' + h.vcpu,
+      h.pid && 'PID ' + h.pid, h.tid && 'TID ' + h.tid, h.host_pid && 'QEMU ' + h.host_pid,
+      h.onchange && 'onchange ' + (h.previous_value ? h.previous_value + ' → ' : '') + h.onchange,
+      h.watch_error, h.link_error];
+    if (!h.access && h.watch_va) fields.push('watch ' + h.watch_va + ' · ' + fmt(h.watch_len) + ' Б');
+    for (const f of fields) if (f) $('meta').append(el('span','mono',f));
+    if (pair) $('links').append(el('span', pair.changes.length ? 'warn' : 'mint',
+      pair.other ? 'Пара ' + pc(pair.other) + ' · ' + label(pair.other) +
+        (pair.changes.length ? '  ·  Отличия: ' + pair.changes.join(', ') : '  ·  Совпадает') : 'Во втором запуске нет пары'));
+    for (const [title, dest] of [['К якорю',active.source(h)], ['К выходу',active.next.get(h)]]) {
+      if (dest) $('links').append(button(title + ' · ' + label(dest), () => jump(dest), 'small'));
+    }
+    for (const dest of active.related.get(h) || [])
+      $('links').append(button(dest.crypto.algorithm + ' · ' + dest.crypto.rule_id, () => jump(dest), 'small'));
+    const names = [];
+    if (c) names.push(['evidence','Инструкции · ' + c.evidence.length]);
+    if (h.access) names.push(['access','Доступ к памяти']);
+    if (dumpList(h).length) names.push(['memory','Память']);
+    if (h.regs || h.values || h.saved) names.push(['regs','Регистры и значения']);
+    if (h.callstack || h.stack || h.history || h.history_after_requested) names.push(['trace','Стек и путь']);
+    names.push(['json','JSON']);
+    if (c || !names.some(x => x[0] === tab) || tab === 'access') tab = names[0][0];
+    for (const [id, title] of names) {
+      const b = button(title, () => { tab = id; draw(); });
+      b.dataset.tab = id; b.setAttribute('role','tab'); $('tabs').append(b);
+    }
+    draw();
+  }
+  function draw() {
+    const body = $('content'), h = selected, token = ++rendering;
+    body.replaceChildren();
+    for (const b of $('tabs').children) b.setAttribute('aria-selected', b.dataset.tab === tab);
+    if (tab === 'memory') memory(h, token).catch(e => {
+      if (token === rendering) body.append(el('p','err',e.message));
+    });
+    if (tab === 'evidence') {
+      const turns = h.crypto.evidence.some(x => x.rol != null || x.unknown_shuffle);
+      const box = el('div','box asm'), t = el('table'), head = el('tr');
+      for (const name of ['Адрес','Инструкция','Байты',...(turns ? ['Поворот влево'] : [])])
+        head.append(el('th',name === 'Байты' ? 'encoding' : '',name));
+      t.append(head);
+      for (const v of h.crypto.evidence) {
+        const turn = v.rol != null || v.unknown_shuffle;
+        const line = el('tr', turn ? 'turn' : ''), asm = el('td','');
+        const mnemonic = v.disas.trim().split(/\s+/)[0];
+        asm.append(el('span','op',mnemonic), document.createTextNode(v.disas.trim().slice(mnemonic.length)));
+        const amount = v.unknown_shuffle ? 'Маска неизвестна' : v.rol != null ? v.rol + ' из ' + v.bits + ' бит' : '';
+        line.append(el('td','',v.rip),asm,el('td','encoding',v.bytes.match(/../g).join(' ')));
+        if (turns) line.append(el('td','rotation',amount));
+        t.append(line);
+      }
+      box.append(t);
+      body.append(box,el('p','dim','Показаны инструкции, по которым сработало правило. Адрес события соответствует последней из них.'));
+      if (active.start && active.start.crypto_compact) body.append(el('p','dim','Компактный режим · один пример на правило в блоке QEMU.'));
+    }
+    if (tab === 'regs') {
+      for (const [name, title] of [['regs','Регистры'],['values','Выражения'],['saved','Сохранено']]) {
+        if (!h[name]) continue;
+        const old = matched && matched[name], data = h[name];
+        const rows = Object.entries(data).map(([k,v]) => [k, old && old[k], v]);
+        table(body, [title, second ? 'Другой запуск' : 'До', 'Сейчас'], rows, k =>
+          old && (name === 'regs' ? regValue(h, k) !== regValue(matched, k) : old[k] !== data[k]));
+      }
+    }
+    if (tab === 'access') {
+      const rows = [['Адрес инструкции',pc(h)], ['Адрес доступа',h.access_va], ['Размер доступа',h.access_size],
+        ['Буфер',h.watch_va], ['Смещение',h.offset], ['Байт в диапазоне',h.size]];
+      if (h.previous_hex) rows.push(['Было',h.previous_hex]);
+      rows.push([h.access === 'write' ? 'Записано' : 'Прочитано',h.value_hex]);
+      if (matched) rows.push(['Другой запуск',matched.value_hex]);
+      table(body,['Поле','Значение'],rows);
+    }
+    if (tab === 'trace') {
+      const tail = active.tails.get(keyOf(h));
+      for (const [name, arr, reason] of [['Стек вызовов',h.callstack,h.callstack_stop],
+        ['Блоки до',h.history],['Блоки после',tail && tail.history_after,tail && tail.reason]]) {
+        if (arr) table(body,['#',name,'Адрес'],arr.map((x,i) => [i,pc(x),x.pc]));
+        if (reason) body.append(el('p','dim',name + ' · ' + reason));
+      }
+      if (h.history_after_requested && !tail) body.append(el('p','warn','Нет продолжения трассы'));
+      if (h.stack) body.append(el('pre','box pad',h.stack.va + '\n' + (h.stack.hex || '').replace(/.{32}/g,'$&\n')));
+    }
+    if (tab === 'json') {
+      const raw = el('div','box pad'); raw.id = 'raw';
+      for (const o of [h, !h.access && active.tails.get(keyOf(h)), second && matched])
+        if (o) raw.append(el('pre','',JSON.stringify(o, null, 2)));
+      body.append(raw);
+    }
+  }
+  function table(body, head, rows, mod) {
+    const box = el('div','box'), t = el('table'), tr = el('tr');
+    for (const cell of head) tr.append(el('th','',cell));
+    t.append(tr);
+    for (const row of rows) {
+      const line = el('tr',mod && mod(row[0]) ? 'mod' : '');
+      for (const val of row) line.append(el('td','',val == null ? '—' : val));
+      t.append(line);
+    }
+    box.append(t); body.append(box);
+  }
+  function graph(box, h, streamName) {
+    const points = active.rows.filter(x => !x.access && x.anchor === h.anchor &&
+      x.host_pid === h.host_pid && x.generation === h.generation &&
+      Number.isFinite((dumpAt(x,streamName) || {}).entropy));
+    if (!points.length) return;
+    const pos = points.indexOf(h);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    function shape(name, values) {
+      const o = document.createElementNS(svg.namespaceURI,name);
+      for (const [k,v] of Object.entries(values)) o.setAttribute(k,v);
+      svg.append(o);
+    }
+    const width = 300, height = 50;
+    svg.setAttribute('class','graph'); svg.setAttribute('viewBox','0 0 300 50'); svg.setAttribute('preserveAspectRatio','none');
+    svg.setAttribute('role','img'); svg.setAttribute('aria-label','Энтропия по срабатываниям');
+    const values = points.map(x => dumpAt(x,streamName).entropy);
+    let lo = 8, hi = 0;
+    for (const v of values) { lo = Math.min(lo,v); hi = Math.max(hi,v); }
+    const x = i => points.length === 1 ? width / 2 : 5 + i * (width - 10) / (points.length - 1);
+    const y = i => hi === lo ? height / 2 : 44 - (values[i] - lo) / (hi - lo) * 38;
+    for (const v of [6,25,44]) shape('line',{x1:0,x2:width,y1:v,y2:v});
+    const poly = [];
+    for (let i = 0; i < points.length; i += Math.ceil(points.length / 900)) poly.push(x(i) + ',' + y(i));
+    poly.push(x(points.length-1) + ',' + y(points.length-1));
+    shape('polyline',{points:poly.join(' ')});
+    if (pos >= 0) shape('circle',{cx:x(pos),cy:y(pos),r:4});
+    const hint = document.createElementNS(svg.namespaceURI,'title');
+    svg.append(hint);
+    const index = e => Math.min(points.length - 1,Math.max(0,Math.round(
+      ((e.clientX - svg.getBoundingClientRect().left) * width / svg.clientWidth - 5) / (width - 10) * (points.length - 1))));
+    svg.onmousemove = e => { const i = index(e); hint.textContent = label(points[i]) + '  ·  ' + values[i].toFixed(4) + ' бит/байт'; };
+    svg.onclick = e => jump(points[index(e)]);
+    box.append(svg);
+  }
+  async function memory(h, token) {
+    const body = $('content'), dumps = dumpList(h);
+    if (!dumpAt(h,stream)) stream = dumps[0][0];
+    const d = dumpAt(h,stream);
+    const run = active, ref = second || run;
+    const previous = d.previous_hit || d.base_hit;
+    const base = !second && previous && run.byHit.get(keyOf({...h,hit:previous}));
+    const reference = manualReference?.ref || base || matched, other = dumpAt(reference,stream);
+    const tools = el('div','tools'), select = el('select');
+    select.setAttribute('aria-label','Дамп'); select.id = 'stream';
+    for (const [name] of dumps) select.add(new Option(name || 'Основной дамп',name));
+    select.value = stream;
+    select.onchange = () => { stream = select.value; draw(); };
+    const attachments = el('label','button push','Выбрать дампы');
+    const input = el('input','file'); input.type = 'file'; input.multiple = true; input.id = 'files';
+    input.onchange = () => {
+      for (const file of input.files) run.local.set(file.name,file);
+      draw();
+    };
+    attachments.title = 'Добавить недостающие файлы для текущего запуска';
+    attachments.append(input);
+    const save = button('Скачать .bin',null,'primary'); save.id = 'save'; save.disabled = true;
+    tools.append(select,attachments,save); body.append(tools);
+    const path = el('div','path',d.dump_path || (d.dedup_of ? 'Копия ' + d.dedup_of : ''));
+    path.id = 'summary'; body.append(path);
+    if (d.dump_error) { body.append(el('div','box pad err',d.dump_error + '  ' + (d.write_error || ''))); return; }
+    const metrics = el('div','box metrics');
+    function metric(name,value) {
+      const cell = el('div'); cell.append(el('div','label',name),el('strong','',value)); metrics.append(cell);
+    }
+    metric('Снимок',d.dedup_of ? 'Копия' : d.snapshot_kind === 'delta' ? 'Дельта' : 'Полный');
+    metric('Байт',fmt(d.captured_len));
+    if (d.modified_bytes != null) metric('Изменено',fmt(d.modified_bytes));
+    if (d.read_len < d.req_len) metric('Не прочитано',fmt(d.req_len - d.read_len));
+    if (Number.isFinite(d.entropy)) metric('Энтропия',d.entropy.toFixed(4));
+    graph(metrics,h,stream); body.append(metrics);
+    const message = el('div','','Собираю снимок…'); message.id = 'message'; body.append(message);
+    let data, prev;
+    try { data = await restore(run,d); } catch (e) { message.textContent = e.message; return; }
+    if (token !== rendering) return;
+    const {bytes,hole} = data;
+    message.textContent = '';
+    save.disabled = false;
+    save.onclick = () => {
+      const a = el('a');
+      a.href = URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+      a.download = ('anchor-' + h.anchor + '-' + h.hit + (stream ? '-' + stream : '') + '.bin').replace(/[^\w.-]/g,'_');
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href),30000);
+    };
+    if (other && !other.dump_error) {
+      try {
+        prev = other.sha256 && d.sha256 === other.sha256 && d.captured_len === other.captured_len ?
+          {bytes,hole:unreadable(other)} : await restore(ref,other);
+      } catch (e) { message.textContent = 'Для сравнения: ' + e.message; }
+    }
+    if (token !== rendering) return;
+    const box = el('div','box'), bar = el('div','bar'), bottom = el('div','row foot');
+    const changed = i => !!prev && (i >= prev.bytes.length || bytes[i] !== prev.bytes[i] || hole(i) !== prev.hole(i));
+    const pageBytes = 256, offset = el('input'), where = el('span','mono dim');
+    const prevPage = button('←',() => render(start - pageBytes),'small');
+    const nextPage = button('→',() => render(start + pageBytes),'small');
+    prevPage.setAttribute('aria-label','Предыдущие байты'); nextPage.setAttribute('aria-label','Следующие байты');
+    const nextChange = button('К отличию',async () => {
+      if (bytes === prev.bytes && availability(d) === availability(other)) {
+        message.textContent = 'Байты и доступность страниц совпадают.';
+        return;
+      }
+      const origin = cursor;
+      nextChange.disabled = true;
+      for (let n = 1; n <= bytes.length; n++) {
+        if (n % 1048576 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (token !== rendering || cursor !== origin) { nextChange.disabled = false; return; }
+        }
+        const i = (cursor + n) % bytes.length;
+        if (changed(i)) { nextChange.disabled = false; render(i, true); return; }
+      }
+      nextChange.disabled = false;
+      message.textContent = bytes.length === prev.bytes.length ? 'Байты и доступность страниц совпадают.' :
+        'Совпадает начало. Сравниваемый снимок длиннее на ' + fmt(prev.bytes.length - bytes.length) + ' Б.';
+    },'small');
+    nextChange.id = 'nextChange'; nextChange.disabled = !prev;
+    offset.id = 'offset'; offset.setAttribute('aria-label','Смещение в hex');
+    offset.onchange = () => {
+      const s = offset.value.trim(), i = parseInt(s,16);
+      if (!/^(0x)?[0-9a-f]+$/i.test(s) || i >= bytes.length) { offset.value = '0x' + start.toString(16); return; }
+      render(i);
+    };
+    bar.append(el('strong','mono',d.dump_va),el('span','dim',prev ?
+      (second ? 'Сравнение с другим запуском' : 'Сравнение с №' + reference.hit) : 'Содержимое'),
+      el('span','push'),prevPage,offset,nextPage,nextChange);
+    const scroll = el('div','hex-scroll'), grid = el('div','hexgrid');
+    scroll.append(grid); box.append(bar,scroll,bottom); body.append(box);
+    bottom.append(where);
+    if (prev) bottom.append(el('span','warn','■ Изменено'));
+    if (availability(d)) bottom.append(el('span','err','?? Недоступно'));
+    if (d.sha256) { const ok = el('span','push mint','✓ SHA-256'); ok.title = d.sha256; bottom.append(ok); }
+    let start = 0, cursor = -1;
+    function render(pos, focus = false) {
+      start = Math.min(Math.floor((bytes.length - 1) / pageBytes),Math.max(0,Math.floor(pos / pageBytes))) * pageBytes;
+      const end = Math.min(start + pageBytes,bytes.length);
+      cursor = focus ? pos : start - 1;
+      offset.value = '0x' + start.toString(16);
+      where.textContent = fmt(start) + '–' + fmt(end - 1) + ' / ' + fmt(bytes.length) + ' Б';
+      prevPage.disabled = !start; nextPage.disabled = end >= bytes.length;
+      grid.replaceChildren();
+      for (let i = start - 16; i < end; i += 16) {
+        const header = i < start, line = el('div','hexrow');
+        line.append(el('span','off',header ? 'OFFSET' : i.toString(16).padStart(8,'0')));
+        let ascii = '';
+        for (let j = 0; j < 16; j++) {
+          const k = i + j, b = bytes[k], missing = !header && k < end && hole(k);
+          const mod = !header && k < end && changed(k);
+          const cell = el('span','byte' + (missing ? ' hole' : mod ? ' changed' : ''),
+            header ? hex(j) : k >= end ? '' : missing ? '??' : hex(b));
+          if (!header && k < end) {
+            cell.title = '+0x' + k.toString(16) + (mod && k < prev.bytes.length ?
+              '  ·  было ' + (prev.hole(k) ? '??' : hex(prev.bytes[k])) : '');
+            if (focus && k === pos) { cell.style.outline = '1px solid var(--amber)'; cell.id = 'found'; }
+            ascii += missing ? '?' : b >= 32 && b <= 126 ? String.fromCharCode(b) : '·';
+          }
+          line.append(cell);
+        }
+        line.append(el('span','ascii',header ? 'ASCII' : ascii)); grid.append(line);
+      }
+    }
+    if (focusOffset?.item === h && focusOffset.name === stream) {
+      render(focusOffset.start,true); focusOffset = null;
+      $('found')?.scrollIntoView({block:'nearest',inline:'nearest'});
+    } else render(0);
+    if (d.page_map) {
+      const m = d.page_map, n = m.count, bits = atob(m.unreadable);
+      const pages = el('details','box pad'), bad = [];
+      for (let i = 0; i < n; i++) if (bits.charCodeAt(i >> 3) & (1 << (i & 7))) bad.push(i);
+      pages.append(el('summary','','Страницы · недоступно ' + fmt(bad.length) + ' из ' + fmt(n)));
+      const arr = [];
+      for (let i = 0; i < bad.length; i++) {
+        const from = bad[i];
+        while (i + 1 < bad.length && bad[i+1] === bad[i] + 1) i++;
+        arr.push(from === bad[i] ? String(from) : from + '–' + bad[i]);
+      }
+      pages.append(el('pre','',arr.length ? 'Номера с нуля · ' + arr.join(', ') : 'Все страницы прочитаны.'));
+      body.append(pages);
+    }
+  }
+  function heading(title,sub) {
+    const row = el('div','row sectionHead');
+    row.append(el('h2','',title));
+    $('workspace').append(row,el('p','dim intro',sub));
+    return row;
+  }
+  const goTo = h => { showView('events'); jump(h); };
+  function empty(text) {
+    $('workspace').append(el('div','hint empty',text));
+  }
+  function scopeLabel() {
+    return filtered.length === active.rows.length ? 'Весь запуск' : 'После фильтра · '+fmt(filtered.length)+' из '+fmt(active.rows.length);
+  }
+  function tableBlock(container,columns) {
+    const box = el('div','box tablebox'), table = el('table'), head = el('thead'), tr = el('tr'), body = el('tbody');
+    for (const name of columns) {
+      const th = el('th');
+      th.append(name); tr.append(th);
+    }
+    head.append(tr); table.append(head,body); box.append(table); container.append(box);
+    return body;
+  }
+  function addCells(body,cells) {
+    const tr = el('tr');
+    for (const item of cells) {
+      const td = el('td');
+      td.append(item == null ? '—' : item); tr.append(td);
+    }
+    body.append(tr);
+    return tr;
+  }
+  function pagedTable(container,columns,rows,cells,size = 75) {
+    const body = tableBlock(container,columns), foot = el('div','row pager');
+    let index = 0;
+    function drawPage() {
+      body.replaceChildren(); foot.replaceChildren();
+      for (const row of rows.slice(index,index+size)) addCells(body,cells(row));
+      const prev = button('←',() => { index -= size; drawPage(); },'small');
+      const next = button('→',() => { index += size; drawPage(); },'small');
+      prev.disabled = index === 0; next.disabled = index+size >= rows.length;
+      foot.append(el('span','mono dim',rows.length ? fmt(index+1)+'–'+fmt(Math.min(index+size,rows.length))+' / '+fmt(rows.length) : 'Нет строк'),
+        el('span','push'),prev,next);
+      foot.hidden = rows.length <= size;
+    }
+    drawPage(); container.append(foot);
+    return body;
+  }
+  function renderGroups() {
+    const tree = groupFindings(filtered);
+    heading('Сводка совпадений',scopeLabel()+'  ·  Сгруппировано по адресному пространству, модулю и функции. Без символов показаны участки по 256 байт.');
+    if (!tree.length) {
+      empty(active.findings.length ? 'В текущем фильтре нет совпадений. Сбрось фильтры в ленте.' :
+        'Для поиска инструкций включи crypto=1 в секции [global].');
+      return;
+    }
+    const grid = el('div','groupGrid'), sidebar = el('div','tree'), right = el('div','summaryPanel');
+    const functions = tree.flatMap(m => m.functions.map(f => ({m,f})));
+    const query = el('input'); query.type = 'search'; query.placeholder = 'Модуль, функция или правило…';
+    query.setAttribute('aria-label','Поиск по сводке'); query.id = 'groupQuery';
+    const treeBody = el('div');
+    sidebar.append(query,treeBody); grid.append(sidebar,right); $('workspace').append(grid);
+    let current;
+    function showFamily(m,f,b) {
+      current?.removeAttribute('aria-current'); b.setAttribute('aria-current','true'); current = b;
+      right.replaceChildren();
+      const eyebrow = el('div','dim mono');
+      eyebrow.textContent = m.module+'   /   '+(f.known ? 'Символ' : 'Диапазон')+'   /   '+fmt(f.count)+' совп.';
+      right.append(eyebrow,el('h2','mono',f.name));
+      const label = el('div','row summaryLine');
+      label.append(el('span','dim','Первое событие'),button(pc(f.first),() => goTo(f.first),'link'));
+      if (f.first.process) label.append(el('span','dim',f.first.process));
+      right.append(label);
+      for (const family of f.families) {
+        const panel = el('section','family finding '+family.best), head = el('div','row');
+        head.append(el('strong','',family.algorithm),el('span','grade',family.verdict),el('span','push mono dim',fmt(family.rows.length)+' совп.'));
+        panel.append(head,el('p','',family.detail));
+        const meta = el('div','row dim');
+        meta.append(el('span','','Правил  '+family.rules.length),el('span','','Шаблонов  '+family.patterns),
+          el('span','','Инструкций ISA  '+family.instructions),el('span','mono',family.widths.length ? 'SIMD  '+family.widths.join(' / ')+' бит' : 'SIMD  —'));
+        panel.append(meta);
+        const rules = el('div','row ruleList');
+        for (const id of family.rules) {
+          const examples = family.rows.filter(h => h.crypto.rule_id === id);
+          const link = button(id+'  ×'+examples.length,() => goTo(examples[0]),'link rule');
+          link.title = examples[0].crypto.reason; rules.append(link);
+        }
+        panel.append(rules);
+        const all = el('details'), summary = el('summary','','Все адреса · '+fmt(family.rows.length));
+        all.append(summary);
+        all.ontoggle = () => {
+          if (all.open && all.childElementCount === 1) pagedTable(all,['Адрес','Правило','Уровень','Время'],family.rows,
+            h => [button(pc(h),() => goTo(h),'link'),h.crypto.rule_id,levels[h.crypto.confidence],now(h)],30);
+        };
+        panel.append(all); right.append(panel);
+      }
+    }
+    function updateTree() {
+      treeBody.replaceChildren(); right.replaceChildren(); current = null;
+      const q = query.value.toLowerCase().trim();
+      const rows = q ? functions.filter(({m,f}) => [m.module,f.name,...f.families.flatMap(a => [a.algorithm,...a.rules])]
+        .join(' ').toLowerCase().includes(q)) : functions;
+      if (!rows.length) { treeBody.append(el('p','dim','Нет совпадений')); return; }
+      let loaded = 0, parent, branch;
+      const more = button('Показать ещё',addBatch,'small');
+      function addBatch() {
+        more.remove();
+        const start = loaded;
+        for (const {m,f} of rows.slice(start,start+150)) {
+          if (parent !== m) {
+            branch = el('details'); branch.open = true; parent = m;
+            const top = el('summary','',m.module+'  ·  '+fmt(m.count));
+            top.title = (m.first.process || '')+'  '+spaceKey(m.first);
+            branch.append(top); treeBody.append(branch);
+          }
+          const b = button('',() => showFamily(m,f,b),'fn');
+          b.title = f.name; b.append(el('span','cut',f.name),el('span','push',fmt(f.count)));
+          branch.append(b); loaded++;
+          if (!current) showFamily(m,f,b);
+        }
+        if (loaded < rows.length) treeBody.append(more);
+      }
+      addBatch();
+    }
+    query.oninput = updateTree; updateTree();
+  }
+  function renderCompare() {
+    const title = heading('Сравнение запусков','Строка объединяет события с одним адресом и порядковым номером. Для модулей используется RVA. Выбери ячейку, чтобы перейти к событию.');
+    title.append(button('Добавить запуски',() => $('compareFile').click(),'push'));
+    if (runs.length < 2) {
+      empty('Добавь ещё один или несколько файлов HTML или JSONL. Данные останутся в этом браузере.');
+      return;
+    }
+    const order = [active,...runs.filter(r => r !== active)], rows = compareMatrix(order);
+    const tools = el('div','row'), diffs = button('Только отличия',() => { changed = !changed; drawMatrix(); },'small');
+    let changed = false;
+    const search = el('input'); search.type = 'search'; search.placeholder = 'Место или правило…';
+    search.setAttribute('aria-label','Поиск по сравнению'); search.oninput = drawMatrix;
+    const total = el('span','push dim mono');
+    tools.append(search,diffs,total);
+    const dest = el('div','matrix');
+    $('workspace').append(tools,dest);
+    function drawMatrix() {
+      const q = search.value.toLowerCase();
+      diffs.setAttribute('aria-pressed',String(changed)); dest.replaceChildren();
+      const visible = rows.filter(r => (!changed || r.different) && (!q ||
+        [pc(r.first),anchorName(r.first),r.first.crypto?.rule_id].join(' ').toLowerCase().includes(q)));
+      total.textContent = fmt(visible.length)+' строк  ·  различий '+fmt(visible.filter(r => r.different).length);
+      const heads = order.map((run,i) => {
+        const head = el('div','row');
+        const b = button(fullTitle(run),() => setPair(run,active),'link'); b.disabled = !i;
+        b.title = i ? 'Сделать базовым запуском' : 'Базовый запуск';
+        head.append(b);
+        if (i) head.append(iconButton('close','Закрыть запуск',() => {
+          runs.splice(runs.indexOf(run),1);
+          setPair(active,runs.find(r => r !== active),selected);
+        }));
+        return head;
+      });
+      pagedTable(dest,['Место',...heads],visible,row => {
+        const name = el('div');
+        name.append(el('div','',anchorName(row.first)+' · '+(row.occurrence+1)),el('small','mono dim',pc(row.first)));
+        return [name,...order.map((run,i) => {
+          const cell = row.items[i];
+          if (!cell) return el('span','err','Нет события');
+          const msg = !i ? 'База' : !row.items[0] ? 'Только здесь' : cell.changes.length ? cell.changes.join(', ') : 'Совпадает';
+          const b = button(msg,() => {
+            view = 'events'; setPair(run,i ? active : order[1],cell.h);
+          },'link '+(!i ? 'blue' : cell.changes.length || !row.items[0] ? 'warn' : 'mint'));
+          b.title = msg+'  ·  '+pc(cell.h); return b;
+        })];
+      });
+    }
+    drawMatrix();
+  }
+  function renderProfile() {
+    heading('Профиль запуска','Замеры включают вложенные вызовы. Время разных потоков может пересекаться. RSS относится ко всему процессу QEMU.');
+    if (!active.exits.length) { empty('Нет записи plugin_exit. Для статистики нужен штатно завершённый запуск.'); return; }
+    const names = {translate:'Трансляция блоков',crypto_scan:'Разбор инструкций',context:'Контекст процесса',crypto_filter:'Фильтр совпадений',
+      capture:'Чтение памяти',process_dump:'Подготовка снимка',write_snapshot:'Запись на диск',output:'JSONL и HTML',exec_map:'Карта · вызовы'};
+    for (const exit of active.exits) {
+      const prof = exit.profile;
+      const section = el('section','profile');
+      $('workspace').append(section);
+      if (exit.host_pid) section.append(el('h3','','QEMU · PID '+exit.host_pid));
+      const stats = el('div','metrics box');
+      function metric(k,v) {
+        const cell = el('div'); cell.append(el('span','label',k),el('strong','',v)); stats.append(cell);
+      }
+      if (prof) {
+        metric('Время запуска',elapsed(prof.wall_us));
+        metric('Пик RSS QEMU',(prof.qemu_peak_rss_kib/1024).toFixed(1)+' МиБ');
+        const n = prof.peb_hits+prof.peb_misses;
+        metric('Попадания PEB',n ? (100*prof.peb_hits/n).toFixed(1)+' %' : '—');
+        metric('Строгий кеш',fmt(prof.filter_revalidated));
+        metric('Быстрый кеш',fmt(prof.filter_fast));
+      }
+      metric('Обходы PEB',fmt(exit.peb_walks || 0)); metric('Пик очереди',fmt(exit.queue_peak_bytes || 0)+' Б');
+      section.append(stats);
+      if (prof?.stages) {
+        const stages = Object.entries(prof.stages).filter(([,v]) => v?.calls > 0 && v.ns >= 0);
+        const max = stages.reduce((s,[,v]) => Math.max(s,v.ns),1);
+        const body = tableBlock(section,['Этап','Вызовы','Время','На вызов','Относительно максимума']);
+        for (const [k,v] of stages.sort((a,b) => b[1].ns-a[1].ns)) {
+          const bar = el('div','meter'), fill = el('div');
+          fill.style.width = 100*v.ns/max+'%'; bar.append(fill);
+          addCells(body,[names[k] || k,fmt(v.calls),elapsed(v.ns/1000),fmt(Math.round(v.ns/v.calls))+' нс',bar]);
+        }
+        if (active.start?.exec_map && !active.start.map_edges && exit.host_pid)
+          section.append(el('p','dim','Карта использует встроенные счётчики QEMU. У них нет отдельных вызовов для замера.'));
+      } else section.append(el('p','dim','Чтобы видеть время этапов, включи profiler=1 в [global].'));
+      if (exit.anchors?.length) {
+        const body = tableBlock(section,['Якорь','Кандидаты','Попадания','Причина','Пропущено при выборке']);
+        for (const a of exit.anchors) addCells(body,[a.name || '#'+a.id,fmt(a.candidates),fmt(a.hits),a.reason,fmt(a.sampled_out)]);
+      }
+      const raw = el('details','pad box');
+      raw.append(el('summary','','Все счётчики'),el('pre','',JSON.stringify(exit,null,2))); section.append(raw);
+    }
+  }
+  function renderMap() {
+    const run = active;
+    const graph = run.graph || (run.graph = executionGraph(run));
+    const {nodes,edges,source} = graph;
+    const total = nodes.reduce((sum,n) => sum+n.visits,0);
+    const title = heading('Карта выполнения',source === 'blocks' ?
+      'Показаны входы в блоки QEMU. Участки упорядочены по адресу, яркость соответствует частоте.' :
+      'Выборка из истории якорей. Окна могут пересекаться. Для точных счётчиков включи exec_map=1.');
+    if (!nodes.length) {
+      empty(run.start?.exec_map ? 'Нет исполненных блоков в выбранном диапазоне или отсутствует штатное завершение.' :
+        'Добавь exec_map=1 в [global]. Для графа переходов дополнительно включи map_edges=1.');
+      return;
+    }
+    title.append(el('span','mono dim push',fmt(nodes.length)+' блоков  ·  '+fmt(total)+' входов  ·  '+fmt(edges.length)+' связей'));
+    const controls = el('div','row mapControls'), mod = el('select'), query = el('input'), summary = el('span','push mono dim');
+    mod.setAttribute('aria-label','Модуль на карте'); mod.id = 'mapModule';
+    mod.add(new Option('Все модули',''));
+    const modules = new Set(nodes.map(n => n.module || 'Без модуля'));
+    for (const name of modules) mod.add(new Option(name,name));
+    query.type = 'search'; query.id = 'mapSearch'; query.placeholder = 'Адрес, функция, CR3…';
+    query.setAttribute('aria-label','Поиск блока');
+    controls.append(mod,query,summary);
+    const heatBox = el('div','box heatBox'), heat = el('canvas'), hover = el('span','mono'), caption = el('div','row');
+    heat.id = 'heat'; heat.setAttribute('aria-label','Тепловая карта блоков по возрастанию адреса');
+    const scale = el('span','scale');
+    for (let i=0; i<=6; i++) {
+      const tile = el('span'); tile.style.opacity = (0.18+0.82*i/6).toFixed(2); scale.append(tile);
+    }
+    caption.append(hover,el('small','push','Реже'),scale,el('small','','Чаще'));
+    heatBox.append(heat,caption);
+    const panels = el('div','mapGrid'), left = el('div','mapList'), right = el('div','connections');
+    panels.append(left,right);
+    $('workspace').append(controls,heatBox,panels);
+    let shown, ordered, cells, position, current = nodes.includes(mapSelection) ? mapSelection : nodes[0];
+    let vertical;
+    const short = n => n.symbol || (n.module && n.rva ? n.module+'+'+n.rva : n.pc);
+    const describe = n => [n.pc,n.module && n.rva ? pc(n) : '',n.symbol,'×'+fmt(n.visits)].filter(Boolean).join('   ·   ');
+    function choose(n) {
+      current = mapSelection = n;
+      if (!shown.includes(n)) { mod.value = ''; query.value = ''; rebuild(); return; }
+      for (const link of left.querySelectorAll('button[data-block]'))
+        link.setAttribute('aria-current',String(link.dataset.block === n.key));
+      drawHeat(); drawNetwork();
+    }
+    function drawHeat() {
+      if (!heat.isConnected || !ordered.length) return;
+      const width = heat.clientWidth;
+      const sparse = ordered.length * 18 <= width;
+      const step = sparse ? 34 : Math.max(3,Math.min(18,Math.floor(Math.sqrt(width*90/ordered.length))));
+      const columns = sparse ? ordered.length : Math.max(1,Math.floor(width/step));
+      const perCell = Math.max(1,Math.ceil(ordered.length/(columns*Math.floor(132/step))));
+      const length = Math.ceil(ordered.length/perCell);
+      heat.style.height = Math.ceil(length/columns)*step+'px';
+      const {ctx} = canvasContext(heat), peak = Math.log1p(shown[0].visits);
+      const color = colors('map'), highlight = colors('active');
+      const widthCell = width/columns;
+      const ink = colors('ink'), fg = colors('fg');
+      ctx.font = '12px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      cells = [];
+      for (let i=0; i<length; i++) {
+        const members = ordered.slice(i*perCell,(i+1)*perCell);
+        const hottest = members.reduce((a,b) => a.visits >= b.visits ? a : b);
+        const chosen = members.includes(current), x = (i%columns)*widthCell, y = Math.floor(i/columns)*step;
+        ctx.fillStyle = chosen ? highlight : color;
+        ctx.globalAlpha = chosen ? 1 : .16+.84*Math.log1p(hottest.visits)/peak;
+        ctx.fillRect(x,y,Math.max(1,widthCell-1),step-1);
+        if (chosen) { ctx.globalAlpha = 1; ctx.strokeStyle = fg; ctx.strokeRect(x+.5,y+.5,widthCell-2,step-2); }
+        if (sparse && widthCell >= 54) {
+          ctx.fillStyle = chosen || ctx.globalAlpha > .6 ? ink : fg;
+          ctx.globalAlpha = 1;
+          const text = hottest.pc+'  ×'+fmt(hottest.visits);
+          const label = ctx.measureText(text).width + 16 <= widthCell ? text : '×'+fmt(hottest.visits);
+          if (ctx.measureText(label).width+8 <= widthCell) ctx.fillText(label,x+widthCell/2,step/2);
+        }
+        cells.push({hottest,first:members[0],last:members.at(-1)});
+      }
+      position = e => {
+        const r = heat.getBoundingClientRect();
+        return cells[Math.floor((e.clientY-r.top)/step)*columns + Math.floor((e.clientX-r.left)/widthCell)];
+      };
+      hover.textContent = describe(current);
+      heat.title = perCell > 1 ? 'До '+perCell+' блоков в ячейке. Клик выбирает самый частый.' : 'Одна ячейка на блок';
+    }
+    heat.onmousemove = e => {
+      const cell = position?.(e);
+      if (cell) hover.textContent = cell.first !== cell.last ?
+        cell.first.pc+' … '+cell.last.pc+'  ·  максимум '+fmt(cell.hottest.visits) : describe(cell.hottest);
+    };
+    heat.onmouseleave = () => { hover.textContent = describe(current); };
+    heat.onclick = e => { const cell = position?.(e); if (cell) choose(cell.hottest); };
+    const observer = new ResizeObserver(() => {
+      if (!heat.isConnected) { observer.disconnect(); return; }
+      drawHeat();
+      if (shown.length && vertical !== (right.clientWidth < 650)) drawNetwork();
+    });
+    observer.observe(heatBox);
+    function drawNetwork() {
+      right.replaceChildren();
+      vertical = right.clientWidth < 650;
+      const head = el('div','row'), meta = el('p','mono dim');
+      head.append(el('strong','mono',short(current)),el('span','push mono mint','×'+fmt(current.visits)));
+      meta.textContent = [current.pc,current.module && pc(current),current.cr3 && 'CR3 '+current.cr3,
+        current.host_pid && 'QEMU '+current.host_pid].filter(Boolean).join('  ·  ');
+      right.append(head,meta);
+      const linked = run.rows.find(h => spaceKey(h) === spaceKey(current) &&
+        (h.rip === current.pc || h.tb === current.pc || h.tb_vaddr === current.pc));
+      if (linked) right.append(button('К событию '+label(linked),() => goTo(linked),'link'));
+      if (!edges.length) {
+        right.append(el('p','hint',run.start?.map_edges ? 'Не зарегистрировано переходов между блоками.' :
+          'Для записи переходов задай map_edges=1 вместе с exec_map=1.'));
+        return;
+      }
+      const loops = current.outgoing.find(e => e.dst === current);
+      const incoming = current.incoming.filter(e => e.src !== current);
+      const outgoing = current.outgoing.filter(e => e.dst !== current);
+      const n = Math.max(3,Math.min(6,Math.max(incoming.length,outgoing.length)));
+      const height = 66*n+64, cy = 35+33*n, svgNS = 'http://www.w3.org/2000/svg';
+      const shape = (tagName,attrs,text) => {
+        const s = document.createElementNS(svgNS,tagName);
+        for (const [k,v] of Object.entries(attrs)) s.setAttribute(k,v);
+        if (text != null) s.textContent = text;
+        return s;
+      };
+      const svg = shape('svg',{id:'network',class:vertical ? 'vertical' : '',
+        viewBox:vertical ? '0 0 376 322' : '0 0 820 '+height,'aria-label':'Соседние блоки и число переходов'});
+      if (!vertical) for (const [x,name] of [[12,'ОТКУДА'],[330,'БЛОК'],[636,'КУДА']])
+        svg.append(shape('text',{x,y:19,class:'netLabel'},name));
+      const point = (x,y,node,center = false) => {
+        const g = shape('g',{class:'vertex'+(center ? ' selected' : ''),transform:'translate('+x+' '+(y-23)+')'});
+        const name = short(node);
+        g.append(shape('title',{},describe(node)),shape('rect',{width:172,height:46,rx:3}),
+          shape('text',{x:10,y:18},name.length > 19 ? name.slice(0,8)+'…'+name.slice(-10) : name),
+          shape('text',{x:10,y:35,class:'netCount'},'× '+fmt(node.visits)));
+        if (!center) {
+          g.setAttribute('tabindex','0'); g.setAttribute('role','button'); g.setAttribute('aria-label',describe(node));
+          g.onclick = () => choose(node);
+          g.onkeydown = e => { if (['Enter',' '].includes(e.key)) { e.preventDefault(); choose(node); } };
+        }
+        svg.append(g);
+      };
+      const line = (d,x,y,count) => {
+        const width = 1.15+3*Math.log1p(count)/Math.log1p(Math.max(1,current.visits));
+        svg.append(shape('path',{d,fill:'none',stroke:colors('map'),'stroke-width':Math.min(5,width)}),
+          shape('path',{d:'M'+x+' '+y+'l-8-4v8z',fill:colors('map')}));
+      };
+      function renderSide(list,leftSide) {
+        const slice = list.slice(0,6);
+        for (const [i,e] of slice.entries()) {
+          const y = cy + (i-(slice.length-1)/2)*66;
+          const x1 = leftSide ? 184 : 496, x2 = leftSide ? 323 : 635;
+          const y1 = leftSide ? y : cy, y2 = leftSide ? cy : y, mid = (x1+x2)/2;
+          const port = (i-(slice.length-1)/2)*6, start = leftSide ? y1 : y1+port, end = leftSide ? y2+port : y2;
+          const elbow = leftSide ? x2-37 : x1+37;
+          line('M'+x1+' '+start+'H'+(elbow-21)+'C'+elbow+' '+start+' '+elbow+' '+end+' '+(elbow+21)+' '+end+'H'+(x2-4),x2,end,e.visits);
+          const tx = mid+(leftSide ? -18 : 18);
+          svg.append(shape('text',{x:tx,y:y-6,'text-anchor':'middle',class:'edgeCount'},fmt(e.visits)));
+          point(leftSide ? 12 : 636,y,leftSide ? e.src : e.dst);
+        }
+      }
+      if (vertical) {
+        for (const top of [true,false]) {
+          const subset = (top ? incoming : outgoing).slice(0,2);
+          for (const [i,e] of subset.entries()) {
+            const x = subset.length === 1 ? 188 : 94+188*i;
+            const port = 188+(x-188)/3, from = top ? x : port, to = top ? port : x;
+            const y = top ? 58 : 184;
+            line('M'+from+' '+y+'c0 44 '+(to-from)+' 36 '+(to-from)+' 78',to,y+78,e.visits);
+            svg.lastChild.setAttribute('transform','rotate(90 '+to+' '+(y+78)+')');
+            svg.append(shape('text',{x,y:y+43,'text-anchor':'middle',class:'edgeCount'},fmt(e.visits)));
+            point(x-86,top ? 35 : 285,top ? e.src : e.dst);
+          }
+        }
+        point(102,161,current,true);
+        if (loops) svg.append(shape('text',{x:282,y:165,class:'edgeCount'},'↻ '+fmt(loops.visits)));
+      } else {
+        renderSide(incoming,true); renderSide(outgoing,false);
+        if (loops) {
+          line('M366 '+(cy-23)+'v-30h80v30',446,cy-23,loops.visits);
+          svg.lastChild.setAttribute('transform','rotate(90 446 '+(cy-23)+')');
+          svg.append(shape('text',{x:405,y:cy-61,'text-anchor':'middle',class:'edgeCount'},'↻ '+fmt(loops.visits)));
+        }
+        point(324,cy,current,true);
+      }
+      const graphBox = el('div','box networkBox'); graphBox.append(svg); right.append(graphBox);
+      right.append(el('p','dim','Стрелки показывают число переходов. Нажми соседний блок, чтобы продолжить путь.'));
+      const all = [...incoming,...outgoing,...(loops ? [loops] : [])];
+      if (all.length) {
+        const d = el('details','neighbors'); d.open = Math.max(incoming.length,outgoing.length) > (vertical ? 2 : 6);
+        d.append(el('summary','','Все связи · '+fmt(all.length))); right.append(d);
+        pagedTable(d,['Откуда','Куда','Переходы'],all,e => [button(short(e.src),() => choose(e.src),'link'),
+          button(short(e.dst),() => choose(e.dst),'link'),fmt(e.visits)],25);
+      }
+    }
+    function rebuild() {
+      const q = query.value.toLowerCase().trim();
+      shown = nodes.filter(n => (!mod.value || (n.module || 'Без модуля') === mod.value) &&
+        (!q || [n.pc,n.symbol,n.module,n.rva,n.cr3,n.host_pid].join(' ').toLowerCase().includes(q)));
+      ordered = [...shown].sort((a,b) => spaceKey(a).localeCompare(spaceKey(b)) || addressOrder(a.pc,b.pc));
+      left.replaceChildren(); right.replaceChildren();
+      summary.textContent = fmt(shown.length)+' / '+fmt(nodes.length);
+      heatBox.hidden = !shown.length;
+      if (!shown.length) { left.append(el('p','hint','Нет блоков для этого фильтра.')); return; }
+      if (!shown.includes(current)) current = shown[0];
+      const seen = new Set(), symbols = new Set();
+      for (const n of shown) if (n.symbol) (seen.has(n.symbol) ? symbols : seen).add(n.symbol);
+      pagedTable(left,['Блок','Входы'],shown,n => {
+        const link = button(short(n),() => choose(n),'link cut'); link.title = describe(n);
+        if (n.symbol && symbols.has(n.symbol)) link.append(el('small','dim cut',' '+n.pc));
+        link.dataset.block = n.key; link.setAttribute('aria-current',String(current === n));
+        return [link,fmt(n.visits)];
+      },50);
+      drawHeat(); drawNetwork();
+    }
+    query.oninput = mod.onchange = rebuild;
+    rebuild();
+  }
+  function renderChanges() {
+    heading('Изменения памяти',scopeLabel()+'  ·  Сравнение по смещению внутри одного потока дампов. Доступность памяти учитывается отдельно.');
+    const run = active, rows = filtered;
+    if (!rows.some(h => dumpList(h).length)) {
+      empty('В выбранных событиях нет снимков. Задай dumpva и dumplen или выбери другой фильтр.');
+      return;
+    }
+    const bar = el('div','row scanTools'), mode = el('select'), full = el('input'), fullLabel = el('label','row');
+    mode.id = 'scanMode'; mode.setAttribute('aria-label','Что сравнить');
+    mode.add(new Option('Соседние снимки','sequence'));
+    if (runs.length > 1) mode.add(new Option('Со всеми запусками','all'));
+    for (const [i,r] of runs.entries()) if (r !== run) mode.add(new Option('С '+fullTitle(r),i));
+    full.type = 'checkbox'; full.id = 'scanFull'; fullLabel.append(full,document.createTextNode('Без лимита 256 МиБ'));
+    const output = el('div'), status = el('p','mono dim scanStatus');
+    const attach = el('label','button','Добавить дампы'), files = el('input','file');
+    files.type = 'file'; files.multiple = true; attach.append(files);
+    attach.title = 'Добавить недостающие файлы для '+fullTitle(run);
+    files.onchange = () => {
+      for (const file of files.files) run.local.set(file.name,file);
+      toast('Добавлено файлов · '+files.files.length); files.value = '';
+    };
+    let stopped = false, running = false;
+    const search = button('Найти изменения',async () => {
+      if (running) { stopped = true; return; }
+      const token = pageToken;
+      const others = mode.value === 'all' ? runs.filter(r => r !== run) :
+        mode.value === 'sequence' ? [] : [runs[Number(mode.value)]];
+      stopped = false; running = true; mode.disabled = full.disabled = true;
+      output.replaceChildren(); search.textContent = 'Остановить';
+      const report = r => { status.textContent = fmt(r.compared)+' пар  ·  '+fmt(r.count)+' диапазонов  ·  '+fmt(r.bytes)+' Б проверено'; };
+      try {
+        const result = await scanChanges(memoryPairs(run,rows,others),{
+          cancelled:() => stopped || token !== pageToken,progress:report,budget:full.checked ? Infinity : 256*1024*1024
+        });
+        if (token !== pageToken || stopped) throw Error('Поиск остановлен');
+        report(result);
+        const metrics = el('div','row diffSummary');
+        metrics.append(el('span','mono warn',fmt(result.changed)+' Б изменений'),
+          el('span','mono err',fmt(result.availability)+' Б сменили доступность'));
+        output.append(metrics);
+        if (result.skipped) output.append(el('p','warn','Пропущено пар · '+result.skipped+'. '+[...new Set(result.errors)].join(' ')));
+        if (result.limited) output.append(el('p','warn','Достигнут лимит объёма. Для полного поиска сними ограничение выше.'));
+        if (result.count > result.ranges.length)
+          output.append(el('p','dim','Показаны самые длинные диапазоны · '+fmt(result.ranges.length)+' из '+fmt(result.count)));
+        if (!result.count) {
+          output.append(el('p','hint',result.compared ? 'В проверенных парах изменений нет.' :
+            'Нет доступных пар. Проверь фильтры, файлы и выбранные запуски.'));
+          return;
+        }
+        const types = {availability:'Доступность',added:'Добавлено',removed:'Удалено',changed:'Байты'};
+        const address = n => '+0x'+n.toString(16);
+        const openRange = ({pair,start,kind}) => {
+          const reverse = kind === 'removed' || start >= pair.d.captured_len;
+          const item = reverse ? pair.before : pair.h, ref = reverse ? pair.h : pair.before;
+          const dest = reverse ? pair.other : pair.run, peer = reverse ? pair.run : pair.other;
+          if (dest !== active || (peer === dest ? null : peer) !== second) {
+            view = 'events'; setPair(dest,dest === peer ? null : peer,item);
+          } else showView('events');
+          manualReference = {item,ref}; focusOffset = {item,start,name:pair.name};
+          stream = pair.name; tab = 'memory'; jump(item);
+        };
+        pagedTable(output,['Диапазон','Байты','Тип','Снимок','Было → стало','Время'],result.ranges,r => {
+          const {h,name,other,before} = r.pair;
+          const span = address(r.start)+(r.length > 1 ? ' … '+address(r.start+r.length-1) : '');
+          const nameAt = (rr,hit) => letter(rr)+'·'+hit.hit;
+          return [button(span,() => openRange(r),'link changeLink'),fmt(r.length),types[r.kind],anchorName(h)+(name ? ' / '+name : ''),
+            nameAt(other,before)+' → '+nameAt(run,h),now(h)];
+        });
+      } catch (error) { status.textContent = error.message; }
+      finally { running = false; mode.disabled = full.disabled = false; search.textContent = 'Найти изменения'; }
+    },'primary');
+    search.id = 'scanChanges'; bar.append(mode,fullLabel,el('span','push'),attach,search);
+    status.textContent = 'Поиск запускается вручную. Результаты сортируются по длине диапазона.';
+    $('workspace').append(bar,status,output);
+  }
+  function showView(name) {
+    view = name; pageToken++;
+    for (const b of $('views').children) {
+      if (b.dataset.view === name) b.setAttribute('aria-current','page');
+      else b.removeAttribute('aria-current');
+    }
+    $('eventsPage').hidden = name !== 'events';
+    $('workspace').hidden = name === 'events';
+    $('timeline').hidden = name !== 'events' || !active.rows.length;
+    $('compare').hidden = !second || name !== 'events';
+    $('workspace').replaceChildren(); $('workspace').scrollTop = 0;
+    if (name === 'events') drawTime();
+    else ({groups:renderGroups,map:renderMap,compare:renderCompare,changes:renderChanges,profile:renderProfile})[name]();
+  }
+  for (const b of $('views').children) b.onclick = () => showView(b.dataset.view);
+  $('theme').onclick = () => {
+    const theme = document.documentElement.dataset.theme === 'day' ? 'night' : 'day';
+    document.documentElement.dataset.theme = theme; persist('theme',theme);
+    if (view === 'map') showView(view); else drawTime();
+  };
+  async function importRuns(files) {
+    if (!files.length) return;
+    const id = ++importId, added = [], errors = [];
+    for (const file of files) {
+      try {
+        for (const r of await readFileRuns(file,() => id !== importId)) added.push(initRun(r));
+      }
+      catch (error) { errors.push(file.name+' · '+error.message); }
+      if (id !== importId) return;
+    }
+    if (added.length) {
+      const first = !runs.length;
+      runs.push(...added);
+      if (first && !added[0].rows.length && added[0].blocks.length) view = 'map';
+      setPair(first ? runs[0] : active,first ? runs[1] : added[0],selected);
+    }
+    if (errors.length) info(errors.join('  '));
+  }
+  $('compareFile').onchange = e => { importRuns([...e.target.files]); e.target.value = ''; };
+  window.addEventListener('dragover',e => e.preventDefault());
+  window.addEventListener('drop',e => { e.preventDefault(); importRuns([...e.dataTransfer.files]); });
+  $('swap').onclick = () => setPair(second,active,matched);
+  $('peer').onchange = e => setPair(active,runs[Number(e.target.value)],selected);
+  $('activeRun').onchange = e => {
+    const next = runs[Number(e.target.value)];
+    setPair(next,next === second ? active : second,next === second ? matched : null);
+  };
+  $('removeCompare').onclick = () => { importId++; setPair(active,null,selected); };
+  $('back').onclick = () => { page--; list(); };
+  $('forward').onclick = () => { page++; list(); };
+  $('clear').onclick = () => clear();
+  for (const id of filterIds) $(id).oninput = () => filter(selected);
+  $('marksOnly').onclick = () => { onlyMarks = !onlyMarks; filter(selected); };
+  $('storeNote').onclick = () => {
+    if (!selected) return;
+    const note = $('note').value.trim(), id = eventId(selected);
+    if (note) active.marks.set(id,note); else active.marks.delete(id);
+    saveMarks(); filter(selected);
+  };
+  $('cancelNote').onclick = () => { $('notePanel').hidden = true; };
+  $('savedToggle').onclick = () => {
+    $('saved').hidden = !$('saved').hidden; $('savedToggle').setAttribute('aria-expanded',String(!$('saved').hidden));
+  };
+  $('presets').onchange = e => { if (e.target.value) applyPreset(presets[Number(e.target.value)]); };
+  $('savePreset').onclick = () => {
+    const name = $('presetName').value.trim();
+    if (!name) { $('presetName').focus(); return; }
+    presets = [{name,...filterState()},...presets.filter(p => p.name !== name)].slice(0,150);
+    persist('presets',presets); updatePresets(); $('presets').value = '0'; $('presetName').value = '';
+  };
+  $('deletePreset').onclick = () => {
+    if ($('presets').value === '') return;
+    presets.splice(Number($('presets').value),1); persist('presets',presets); updatePresets();
+  };
+  $('exports').ontoggle = () => { $('exportCount').textContent = 'Отфильтровано · '+fmt(filtered.length); };
+  document.addEventListener('click',e => { if (!$('exports').contains(e.target)) $('exports').open = false; });
+  $('jsonExport').onclick = () => download('anchor-events.json',JSON.stringify(filtered,null,2));
+  $('csvExport').onclick = () => download('anchor-events.csv','\ufeff'+csvEvents(filtered,active.marks),'text/csv;charset=utf-8');
+  $('annoExport').onclick = () => download('anchor-annotations.json',JSON.stringify(annotations(filtered,active.marks),null,2));
+  $('backup').onclick = () => download('anchor-workspace.json',JSON.stringify({
+    format:'anchor.workspace',version:1,runs:runs.map(r => [runId(r),[...r.marks]]),presets,filter:filterState()
+  },null,2));
+  $('restoreSession').onchange = async e => {
+    const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (data.format !== 'anchor.workspace' || data.version !== 1 || !Array.isArray(data.runs) || !Array.isArray(data.presets))
+        throw Error('Неизвестный формат заметок');
+      const marks = new Map(data.runs);
+      let found = 0;
+      for (const r of runs) if (marks.has(runId(r))) {
+        readMarks(r,marks.get(runId(r)),true); persist('m.'+runId(r),[...r.marks]); found++;
+      }
+      presets = [...data.presets,...presets.filter(p => !data.presets.some(q => q?.name === p.name))];
+      updatePresets(); persist('presets',presets);
+      if (data.filter?.values && found) applyPreset(data.filter); else filter(selected);
+      $('exports').open = false;
+      toast('Фильтров · '+presets.length+'  ·  Совпавших запусков · '+found);
+    } catch (error) { info(error.message); }
+  };
+  window.addEventListener('keydown',e => {
+    if (e.altKey || e.ctrlKey || e.metaKey || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+    if (e.key === 'Escape') { $('exports').open = false; $('notePanel').hidden = true; }
+    if (e.key === '/') { e.preventDefault(); if (view !== 'events') showView('events'); $('query').focus(); }
+    if (view !== 'events') return;
+    if (e.code === 'KeyB' && selected) { e.preventDefault(); markEvent(selected); }
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = filtered[filtered.indexOf(selected)+(e.key === 'ArrowUp' ? -1 : 1)];
+      if (next) jump(next);
+    }
+  });
+  updatePresets();
+  load();
+  showView(!active.rows.length && active.blocks.length ? 'map' : 'events');
+});
+</script>

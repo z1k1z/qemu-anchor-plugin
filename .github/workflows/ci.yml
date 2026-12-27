@@ -8,7 +8,28 @@ permissions:
   contents: read
 
 jobs:
+  windows-fixtures:
+    name: MSVC · native x64 fixtures
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and verify Windows executables
+        shell: cmd
+        run: call tests\build-msvc.cmd
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compiler-fixtures
+          path: |
+            build/msvc/*.exe
+            build/msvc/*.map
+          if-no-files-found: error
+          retention-days: 1
+
   integration:
+    needs: windows-fixtures
     name: ${{ matrix.compiler }} · zstd ${{ matrix.zstd }} · libcrypto ${{ matrix.openssl }}
     runs-on: ubuntu-latest
     container: archlinux:base-devel
@@ -34,10 +55,17 @@ jobs:
             glib2 python nodejs zstd openssl capstone qemu-common qemu-system-x86 qemu-system-x86-firmware qemu-user
       - name: Install Firefox and guest libraries for the integration tests
         if: matrix.browser == 'ON'
-        run: pacman -S --noconfirm --needed firefox libsodium nettle libgcrypt libb2 libblake3 xxhash
+        run: |
+          pacman -S --noconfirm --needed firefox libsodium nettle libgcrypt libb2 libblake3 xxhash \
+            gnutls libmd lld llvm gzip bzip2 xz
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: matrix.compiler == 'gcc'
+        with:
+          name: compiler-fixtures
+          path: build/msvc
       - name: Build
         env:
           CC: ${{ matrix.compiler }}
@@ -45,6 +73,7 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DANCHOR_WITH_ZSTD=${{ matrix.zstd }} -DANCHOR_WITH_OPENSSL=${{ matrix.openssl }} \
             -DANCHOR_WITH_CAPSTONE=${{ matrix.capstone }} \
+            -DANCHOR_EMBED_VIEWER=${{ matrix.browser }} \
             -DANCHOR_TEST_BROWSER=${{ matrix.browser }}
           cmake --build build
       - name: Check examples and run both QEMU test suites
@@ -58,3 +87,8 @@ jobs:
       - name: Check labelled library calls and negative controls
         if: matrix.compiler == 'gcc'
         run: python3 tests/crypto_bench.py build/libanchor.so --sizes 64 4096 --min-f1 0.90
+      - name: Verify native and PE addresses, independent APIs and control programs
+        if: matrix.compiler == 'gcc'
+        run: |
+          python3 tests/validation.py build/libanchor.so --elf --clang-cl --msvc build/msvc \
+            --libraries --controls --spills --check

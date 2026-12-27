@@ -26,7 +26,7 @@ struct CryptoInsn {
     CryptoOp op;
     unsigned width, amount;
     bool covered, has_constant, vector, immediate_move, and_not;
-    bool table_lookup, table_xor;
+    bool table_lookup, table_xor, stack_flow;
     unsigned char table_base, table_dest;
     uint32_t table_offset;
     uint64_t constant;
@@ -310,14 +310,101 @@ static void crypto_table_operand(CryptoInsn *op, const char *address, int dest, 
     op->table_offset = (uint32_t)offset;
 }
 
-static void crypto_decode(CryptoInsn *op, CryptoInsn **regs)
+/* Optional local spill tracking. No guest stack reads. Only direct scalar
+ * stack/frame-relative accesses with a known size can share a value.
+ * An arbitrary store, a change of base, an overlap or an unknown width
+ * discards the frame. Never carry the map across translation blocks. */
+enum { CRYPTO_SPILLS = 32 };
+typedef struct {
+    unsigned used, base;
+    struct { int offset; unsigned width; } slots[CRYPTO_SPILLS];
+} CryptoFrame;
+
+static int crypto_spill(CryptoFrame *frame, const char *mn, const char *arg, bool att,
+                        bool store, CryptoInsn **regs, unsigned *bits)
+{
+    char expr[64];
+    if (g_strlcpy(expr, arg, sizeof(expr)) >= sizeof(expr)) return -1;
+    unsigned width = 0;
+    char *start, *end;
+    const char *base;
+    if (att) {
+        char *bracket = strchr(expr, '(');
+        if (!bracket || bracket[1] != '%' || strlen(bracket) != 6 || bracket[5] != ')') return -1;
+        start = expr;
+        *bracket = bracket[5] = 0;
+        base = bracket + 2;
+        size_t len = strlen(mn);
+        if (len >= 3 && (mn[len-1] == 'l' || mn[len-1] == 'q'))
+            width = mn[len-1] == 'l' ? 32 : 64;
+    } else {
+        if (g_str_has_prefix(expr, "dword ptr [")) width = 32;
+        else if (g_str_has_prefix(expr, "qword ptr [")) width = 64;
+        else return -1;
+        start = strchr(expr, '[') + 1;
+        char *close = strchr(start, ']');
+        if (!close || close[1] || close-start < 3) return -1;
+        *close = 0;
+        char *out = start;
+        for (char *p = start; *p; p++) if (*p != ' ') *out++ = *p;
+        *out = 0;
+        if (out-start < 3) return -1;
+        base = !strncmp(start, "rbp", 3) ? "rbp" : !strncmp(start, "ebp", 3) ? "ebp" :
+               !strncmp(start, "rsp", 3) ? "rsp" : !strncmp(start, "esp", 3) ? "esp" : "";
+        start += 3;
+        if (*start && *start != '+' && *start != '-') return -1;
+    }
+    unsigned id = !strcmp(base, "rbp") ? 1 : !strcmp(base, "rsp") ? 2 :
+                  !strcmp(base, "ebp") ? 3 : !strcmp(base, "esp") ? 4 : 0;
+    if (!id || !width) return -1;
+    static const char *const scalar[] = {"mov","add","sub","xor","and","or","shl","sal","shr","rol","ror",NULL};
+    char name[16];
+    if (g_strlcpy(name, mn, sizeof(name)) >= sizeof(name)) return -1;
+    if (att) name[strlen(name)-1] = 0;
+    if (!g_strv_contains(scalar, name)) return -1;
+    gint64 disp = 0;
+    if (*start) {
+        disp = g_ascii_strtoll(start, &end, 0);
+        if (*end || end == start || disp < -65536 || disp > 65536) return -1;
+    }
+    if (frame->used && frame->base != id) return -1;
+    for (unsigned i = 0; i < frame->used; i++) {
+        int off = frame->slots[i].offset;
+        unsigned w = frame->slots[i].width;
+        if (disp == off && width == w) {
+            *bits = width;
+            return CRYPTO_REGISTERS + (int)i;
+        }
+        if (disp < off + (int)w/8 && off < disp + width/8) return -1;
+    }
+    if (!store || strcmp(name, "mov") || frame->used == CRYPTO_SPILLS) return -1;
+    unsigned slot = frame->used++;
+    frame->base = id;
+    frame->slots[slot].offset = (int)disp;
+    frame->slots[slot].width = width;
+    *bits = width;
+    regs[CRYPTO_REGISTERS+slot] = NULL;
+    return CRYPTO_REGISTERS + (int)slot;
+}
+
+static bool crypto_is_vector(int reg)
+{
+    return reg >= 16 && reg < CRYPTO_REGISTERS;
+}
+
+
+static void crypto_decode(CryptoInsn *op, CryptoInsn **regs, CryptoFrame *frame)
 {
     char buf[192];
-    if (!op->text || g_strlcpy(buf, op->text, sizeof(buf)) >= sizeof(buf)) return;
+    if (!op->text || g_strlcpy(buf, op->text, sizeof(buf)) >= sizeof(buf)) {
+        if (frame) frame->used = 0;
+        return;
+    }
     char *mn = g_strstrip(buf);
     for (char *p = mn; *p; p++) *p = g_ascii_tolower(*p);
     char *sep = strpbrk(mn, " \t");
     if (!sep) {
+        if (frame && strcmp(mn, "nop")) frame->used = 0;
         if (!strcmp(mn, "cpuid")) for (unsigned r = 0; r < 4; r++) regs[r] = op;
         if (!strcmp(mn, "rdtsc") || !strcmp(mn, "rdtscp")) {
             regs[0] = regs[2] = op;
@@ -331,17 +418,31 @@ static void crypto_decode(CryptoInsn *op, CryptoInsn **regs)
     char *args[4];
     bool att;
     unsigned n = crypto_operands(sep, args, &att);
-    if (!n) return;
+    if (!n) { if (frame) frame->used = 0; return; }
     int dest = crypto_register(args[n-1], &op->width);
     if (n == 1 && (g_str_has_prefix(mn, "mul") || g_str_has_prefix(mn, "imul") ||
                    g_str_has_prefix(mn, "div") || g_str_has_prefix(mn, "idiv"))) {
         regs[0] = regs[2] = op;
         return;
     }
-    if (dest < 0) return;
-    CryptoInsn *old = regs[dest];
     unsigned ignored;
     int src = n < 2 ? -1 : crypto_register(args[n-2], &ignored);
+    if (frame) {
+        if (dest == 4 || dest == 5 || g_str_has_prefix(mn, "push") || g_str_has_prefix(mn, "pop") ||
+            g_str_has_prefix(mn, "xchg") || g_str_has_prefix(mn, "xadd") ||
+            g_str_has_prefix(mn, "cmpxchg") || g_str_has_prefix(mn, "enter")) frame->used = 0;
+        if (dest < 0) {
+            if (n == 2) dest = crypto_spill(frame, mn, args[1], att, true, regs, &op->width);
+            if (dest < 0) frame->used = 0;
+        } else if (frame->used && n == 2 && src < 0 && !crypto_is_vector(dest)) {
+            unsigned width;
+            src = crypto_spill(frame, mn, args[0], att, false, regs, &width);
+            if (src >= 0 && op->width != width) src = -1;
+        }
+        op->stack_flow = dest >= CRYPTO_REGISTERS || src >= CRYPTO_REGISTERS;
+    }
+    if (dest < 0) return;
+    CryptoInsn *old = regs[dest];
     int src2 = n < 3 ? -1 : crypto_register(args[n-3], &ignored);
     uint64_t imm = 0;
     bool number = crypto_number(args[0], &imm);
@@ -362,7 +463,7 @@ static void crypto_decode(CryptoInsn *op, CryptoInsn **regs)
         g_str_has_prefix(mn, "nop") || g_str_has_prefix(mn, "push")) return;
     regs[dest] = op;
     if (n < 2 || (op->width && op->width < 32)) return;
-    bool vector = op->vector = dest >= 16;
+    bool vector = op->vector = crypto_is_vector(dest);
     bool vex = vector && mn[0] == 'v';
     if (vex) mn++;
     size_t len = strlen(mn);
@@ -375,7 +476,7 @@ static void crypto_decode(CryptoInsn *op, CryptoInsn **regs)
     if (!strcmp(mn, "mov") || !strcmp(mn, "movdqa") || !strcmp(mn, "movdqu") ||
         !strcmp(mn, "movaps") || !strcmp(mn, "movups") || !strcmp(mn, "movdqa32") ||
         !strcmp(mn, "movdqu32") || !strcmp(mn, "movdqa64") || !strcmp(mn, "movdqu64")) {
-        if (src >= 0 && (src >= 16) == vector) regs[dest] = regs[src] == op ? old : regs[src];
+        if (src >= 0 && crypto_is_vector(src) == vector) regs[dest] = regs[src] == op ? old : regs[src];
         return;
     }
     if (!strcmp(mn, "lea")) {
@@ -1209,14 +1310,16 @@ static void crypto_aggregate(CryptoInsn *ops, size_t count, CryptoEmit emit, voi
     }
 }
 
-static void crypto_software(CryptoInsn *ops, size_t count, CryptoLevel minimum,
+static void crypto_software(CryptoInsn *ops, size_t count, CryptoLevel minimum, bool spills,
                             CryptoEmit emit, void *user)
 {
     if (minimum == CRYPTO_EXACT) return;
     CryptoInsn inputs[CRYPTO_REGISTERS] = {0};
-    CryptoInsn *regs[CRYPTO_REGISTERS];
+    CryptoInsn *regs[CRYPTO_REGISTERS + CRYPTO_SPILLS];
+    CryptoFrame frame;
+    frame.used = 0;
     for (unsigned r = 0; r < CRYPTO_REGISTERS; r++) regs[r] = &inputs[r];
-    for (size_t i = 0; i < count; i++) crypto_decode(&ops[i], regs);
+    for (size_t i = 0; i < count; i++) crypto_decode(&ops[i], regs, spills ? &frame : NULL);
     crypto_mixes(ops, count, minimum, emit, user);
     crypto_salsa(ops, count, minimum, emit, user);
     crypto_sm3(ops, count, minimum, emit, user);

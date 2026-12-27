@@ -373,7 +373,8 @@ static GMutex flow_mutex;
 static uint32_t by_first_byte[256], by_second_byte[256];
 static uint32_t by_address[256];
 static bool system_emulation;
-static bool crypto_enabled, crypto_compact;
+static bool crypto_enabled, crypto_compact, crypto_spills;
+static gint64 crypto_filter_ttl;
 static CryptoLevel crypto_minimum = CRYPTO_PARTIAL;
 static char *crypto_module, *crypto_process;
 static uint64_t crypto_limit = 4096, crypto_matches, crypto_site_overflow;
@@ -437,6 +438,7 @@ static uint64_t dedup_entries, dedup_evictions;
 static GQueue dedup_lru = G_QUEUE_INIT;
 static bool opt_entropy = false;
 static bool opt_sha256 = false;
+static bool sha256_configured, entropy_configured;
 static bool opt_fsync_every = false;
 static bool opt_async_write = true;
 #ifdef ANCHOR_WITH_ZSTD
@@ -455,6 +457,8 @@ static GRWLock control_gate;
 
 #define STAT_LOAD(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define STAT_ADD(x, amount) ((void)__atomic_fetch_add(&(x), (uint64_t)(amount), __ATOMIC_RELAXED))
+
+#include "profile.h"
 
 static GMutex reg_init_mutex;
 static gint regs_initialized = 0;
@@ -645,6 +649,7 @@ static void report_line(const char *json);
 
 static void log_json_line(const char *json_str)
 {
+    PROFILE_SCOPE(PROF_LOG);
     static bool reported_error;
     g_mutex_lock(&log_mutex);
     if (report_fd >= 0) report_line(json_str);
@@ -839,6 +844,7 @@ done:
 
 static bool write_snapshot(const WriteJob *job, const GArray *ranges, bool sync, size_t *written)
 {
+    PROFILE_SCOPE(PROF_WRITE);
     *written = 0;
     int fd = open(job->filepath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return false;
@@ -1806,15 +1812,29 @@ static bool read_peb_root(const RegEntry *segment, int bits, PebRoot *root, Gues
     uint64_t id_off = native ? peb_cfg.teb_client_id_off : 0x20;
     uint64_t image_off = native ? peb_cfg.peb_image_off : 0x08;
     uint64_t width = bits == 32 ? 4 : 8;
-    if (!read_reg(segment, ctx->regs, &teb) || !is_valid_peb_ptr_bits(teb, bits) ||
-        !read_guest_ptr_bits(teb + peb_off, bits, &peb) || !is_valid_peb_ptr_bits(peb, bits))
+    if (!read_reg(segment, ctx->regs, &teb) || !is_valid_peb_ptr_bits(teb, bits))
         return false;
 
-    /* ClientId belongs to the TEB. The loader can still be initializing or
-     * tearing down while these IDs and ImageBaseAddress are already valid. */
-    if (!ctx->pid && !ctx->tid) {
-        uint64_t pid = 0, tid = 0;
-        read_pointer_pair(teb + id_off, bits, &pid, &tid);
+    /* A standard TEB keeps ClientId and PEB in the same small region.
+     * With custom offsets or a page fault, fall back to individual reads. */
+    bool need_ids = !ctx->pid && !ctx->tid;
+    bool combined = false;
+    uint64_t pid = 0, tid = 0;
+    if (need_ids && peb_off >= id_off + 2 * width && peb_off - id_off <= 64 &&
+        is_valid_peb_ptr_bits(teb + peb_off + width - 1, bits)) {
+        GByteArray *buf = get_scratch_buffer();
+        size_t span = peb_off - id_off + width;
+        if (qemu_plugin_read_memory_vaddr(teb + id_off, buf, span) && buf->len >= span) {
+            pid = load_le(buf->data, width);
+            tid = load_le(buf->data + width, width);
+            peb = load_le(buf->data + peb_off - id_off, width);
+            combined = true;
+        }
+    }
+    if ((!combined && !read_guest_ptr_bits(teb + peb_off, bits, &peb)) ||
+        !is_valid_peb_ptr_bits(peb, bits)) return false;
+    if (need_ids) {
+        if (!combined) read_pointer_pair(teb + id_off, bits, &pid, &tid);
         if (pid <= UINT32_MAX) ctx->pid = pid;
         if (tid <= UINT32_MAX) ctx->tid = tid;
     }
@@ -1864,10 +1884,11 @@ static bool read_loader_node(uint64_t entry, int bits, LoaderNode *node)
     return true;
 }
 
+enum { LOADER_NAME_MAX = 512 };
 static const uint8_t *read_loader_name(const LoaderNode *node, int bits)
 {
     uint16_t len = (uint16_t)node->lengths;
-    if (!len || (len & 1) || len > 512 || len > node->lengths >> 16 ||
+    if (!len || (len & 1) || len > LOADER_NAME_MAX || len > node->lengths >> 16 ||
         !is_valid_peb_ptr_bits(node->name_addr, bits) ||
         !is_valid_peb_ptr_bits(node->name_addr + len - 1, bits)) return NULL;
     GByteArray *buf = get_scratch_buffer();
@@ -2062,6 +2083,7 @@ static void identify_guest(GuestContext *ctx)
 static void resolve_guest_context(GuestContext *ctx)
 {
     if (ctx->resolved) return;
+    PROFILE_SCOPE(PROF_CONTEXT);
     ctx->resolved = true;
     identify_guest(ctx);
     const PebKey *key = &ctx->peb;
@@ -2069,6 +2091,10 @@ static void resolve_guest_context(GuestContext *ctx)
     bool cacheable = key->cr3 && peb_cfg.ttl_us > 0;
     gint64 now = cacheable ? g_get_monotonic_time() : 0;
     GPtrArray *mods = cacheable ? cached_modules(key, ctx->rip, now) : NULL;
+    if (G_UNLIKELY(profiler_enabled && cacheable)) {
+        if (mods) STAT_ADD(profile_cache_hits, 1);
+        else STAT_ADD(profile_cache_misses, 1);
+    }
     if (!mods) {
         STAT_ADD(peb_walk_total, 1);
         mods = g_ptr_array_new_with_free_func(free_peb_module_entry);
@@ -2113,6 +2139,9 @@ static void clear_guest_context(GuestContext *ctx)
 }
 
 G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(GuestContext, clear_guest_context)
+
+#include "exec_map.h"
+#include "context_filter.h"
 
 static void append_pc(GString *json, uint64_t pc, GPtrArray *modules)
 {
@@ -2758,6 +2787,7 @@ static bool materialize_patch(WriteJob *job)
 
 static bool capture_payload(WriteJob *job)
 {
+    PROFILE_SCOPE(PROF_CAPTURE);
     DumpStream *stream = job->stream;
     Capture *c = &job->capture;
     if (job->req_len < CHUNK_SIZE || !(dedup_enabled || job->ac->diff || opt_sha256 || opt_entropy))
@@ -2946,6 +2976,7 @@ static size_t changed_ranges(const Snapshot *prev, const Capture *c, size_t begi
 
 static void process_dump(WriteJob *job, bool force_sync)
 {
+    PROFILE_SCOPE(PROF_DUMP);
     AnchorConfig *ac = job->ac;
     Capture *c = &job->capture;
     GString *json = job->json;
@@ -3549,6 +3580,11 @@ static void reset_child_state(void)
 {
     g_mutex_lock(&flow_mutex);
     if (g_atomic_int_get(&child_needs_reset)) {
+        if (profiler_enabled) {
+            profile_reset();
+            start_us = g_get_monotonic_time();
+        }
+        if (map_enabled) map_reset_child();
         if (crypto_seen) {
             g_hash_table_remove_all(crypto_seen);
             crypto_matches = crypto_site_overflow = 0;
@@ -3577,6 +3613,8 @@ static void vcpu_exit_cb(unsigned vcpu, void *unused)
     if (crypto_slots && crypto_batches) crypto_drain(vcpu, NULL);
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
+    if (map_cursors) map_reset_vcpu(vcpu);
+    if (filter_slots) clear_exclusion(vcpu);
     if (trace_slots) {
         TraceSlot *slot = qemu_plugin_scoreboard_find(trace_slots, vcpu);
         if (slot->ring) {
@@ -4130,13 +4168,14 @@ static inline qemu_plugin_u64 crypto_slot(const CryptoSite *site)
 
 /* A fork can resume in a TB inherited from the parent, including its
  * conditional instrumentation. Clear that vCPU's cache before guest code. */
-static void crypto_syscall_return(unsigned vcpu, int64_t nr, int64_t ret, void *unused)
+static void user_syscall_return(unsigned vcpu, int64_t nr, int64_t ret, void *unused)
 {
     (void)nr;
     (void)ret;
     (void)unused;
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) {
-        memset(qemu_plugin_scoreboard_find(crypto_slots, vcpu), 0, sizeof(uint64_t) * (CRYPTO_SLOTS + 1));
+        if (crypto_slots)
+            memset(qemu_plugin_scoreboard_find(crypto_slots, vcpu), 0, sizeof(uint64_t) * (CRYPTO_SLOTS + 1));
         reset_child_state();
     }
 }
@@ -4175,9 +4214,10 @@ static inline uint64_t crypto_space(uint64_t cr3)
 }
 
 /* Return whether later sites in this traversal still need their own checks.
- * Only a definite exclusion can suppress a whole group. Do not retain a
- * negative decision across TB visits, module loads or context changes. */
-static bool crypto_visit(unsigned vcpu, CryptoSite *site, const CryptoSite *last)
+ * Only a definite exclusion can suppress a whole group. The optional
+ * short TTL is the only mode that can skip loader validation. */
+static bool crypto_visit(unsigned vcpu, CryptoSite *site, const CryptoSite *last,
+                         RegisterCache *prepared)
 {
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     if (STAT_LOAD(crypto_matches) >= crypto_limit ||
@@ -4187,20 +4227,30 @@ static bool crypto_visit(unsigned vcpu, CryptoSite *site, const CryptoSite *last
     }
     RegisterCache regs;
     regs.valid = 0;
-    g_auto(GuestContext) ctx = { .rip = site->pc, .regs = &regs };
+    g_auto(GuestContext) ctx = { .rip = site->pc, .regs = prepared ? prepared : &regs };
     uint64_t space = (uint64_t)host_pid;
     if (system_emulation) {
         uint64_t cr3 = 0;
-        read_reg(reg_cr3, &regs, &cr3);
+        read_reg(reg_cr3, ctx.regs, &cr3);
         space = crypto_space(cr3);
         if (STAT_LOAD(site->last_space) == space) return true;
     }
-    resolve_guest_context(&ctx);
-    if (crypto_process && g_strcmp0(crypto_process, ctx.process_folded))
-        return !last || !ctx.process_folded || !peb_cfg.ttl_us;
-    if (crypto_module && g_strcmp0(crypto_module, ctx.module_folded))
-        return !last || !ctx.module_folded || !peb_cfg.ttl_us ||
-               last->pc < ctx.base || last->pc - ctx.base >= ctx.module_size;
+    {
+        PROFILE_SCOPE(PROF_FILTER);
+        CryptoExclusion *e = filter_slots ? qemu_plugin_scoreboard_find(filter_slots, vcpu) : NULL;
+        if (e && filter_cached(e, &ctx, space))
+            return !last || !excluded_region(e, last->pc);
+        resolve_guest_context(&ctx);
+        if (crypto_process && g_strcmp0(crypto_process, ctx.process_folded)) {
+            if (ctx.process_folded) filter_remember(e, &ctx, true);
+            return !last || !ctx.process_folded || !peb_cfg.ttl_us;
+        }
+        if (crypto_module && g_strcmp0(crypto_module, ctx.module_folded)) {
+            if (ctx.module_folded) filter_remember(e, &ctx, false);
+            return !last || !ctx.module_folded || !peb_cfg.ttl_us ||
+                   last->pc < ctx.base || last->pc - ctx.base >= ctx.module_size;
+        }
+    }
     CryptoKey lookup = {space, site->description};
     g_mutex_lock(&crypto_mutex);
     uint64_t number = 0;
@@ -4254,7 +4304,7 @@ static void crypto_drain(unsigned vcpu, void *unused)
     if (!progress || progress > CRYPTO_RECEIPTS) return;
     qemu_plugin_u64_set(crypto_progress(), vcpu, 0);
     CryptoReceipt *end = crypto_batches + progress - 1;
-    for (CryptoReceipt *p = end - end->index; p <= end; p++) crypto_visit(vcpu, p->site, NULL);
+    for (CryptoReceipt *p = end - end->index; p <= end; p++) crypto_visit(vcpu, p->site, NULL, NULL);
 }
 
 static void crypto_drain_all(void)
@@ -4275,7 +4325,7 @@ static void crypto_discon(unsigned vcpu, enum qemu_plugin_discon_type type, uint
 static void crypto_exec(unsigned vcpu, void *data)
 {
     if (crypto_slots && crypto_batches) crypto_drain(vcpu, NULL);
-    crypto_visit(vcpu, data, NULL);
+    crypto_visit(vcpu, data, NULL, NULL);
 }
 
 static void crypto_instrument(struct qemu_plugin_insn *insn, CryptoSite *site)
@@ -4293,7 +4343,7 @@ static void crypto_instrument(struct qemu_plugin_insn *insn, CryptoSite *site)
 static void crypto_batch_exec(unsigned vcpu, void *data)
 {
     CryptoReceipt *end = data;
-    for (CryptoReceipt *p = end - end->index; p <= end; p++) crypto_visit(vcpu, p->site, NULL);
+    for (CryptoReceipt *p = end - end->index; p <= end; p++) crypto_visit(vcpu, p->site, NULL, NULL);
     qemu_plugin_u64_set((qemu_plugin_u64){crypto_slots, (end->serial % CRYPTO_SLOTS) * sizeof(uint64_t)},
                         vcpu, end->serial);
 }
@@ -4307,9 +4357,11 @@ static void crypto_check_group(unsigned vcpu, void *data)
 {
     CryptoReceipt *end = data, *first = end - end->index;
     bool needed = false;
+    RegisterCache regs;
+    regs.valid = 0;
     if (STAT_LOAD(crypto_matches) < crypto_limit) {
         uint64_t cr3;
-        if (!read_reg(reg_cr3, NULL, &cr3)) {
+        if (!read_reg(reg_cr3, &regs, &cr3)) {
             needed = true;
         } else {
             uint64_t space = crypto_space(cr3);
@@ -4321,7 +4373,7 @@ static void crypto_check_group(unsigned vcpu, void *data)
             }
         }
     }
-    if (needed) needed = crypto_visit(vcpu, first->site, end->site);
+    if (needed) needed = crypto_visit(vcpu, first->site, end->site, &regs);
     qemu_plugin_u64_set(qemu_plugin_scoreboard_u64(crypto_gate), vcpu, needed);
 }
 
@@ -4408,6 +4460,8 @@ static void crypto_register_match(const CryptoMatch *m, void *data)
     CryptoInsn *last = m->evidence[m->count-1];
     g_autoptr(GString) desc = g_string_sized_new(256 + m->count * 96);
     json_string(desc, "disas", last->text);
+    const char *symbol = qemu_plugin_insn_symbol(last->insn);
+    if (symbol && *symbol) json_string(desc, "symbol", symbol);
     g_string_append(desc, ",\"crypto\":{\"rule_id\":\"");
     append_json_escaped(desc, m->id);
     g_string_append_c(desc, '"');
@@ -4416,6 +4470,12 @@ static void crypto_register_match(const CryptoMatch *m, void *data)
     json_string(desc, "scope", m->level == CRYPTO_EXACT ? "instruction" :
                 m->level == CRYPTO_HINT ? "operation" : "pattern");
     json_string(desc, "reason", m->reason);
+    for (unsigned i = 0; i < m->count; i++) {
+        if (m->evidence[i]->stack_flow) {
+            g_string_append(desc, ",\"stack_flow\":true");
+            break;
+        }
+    }
     g_string_append(desc, ",\"evidence\":[");
     for (unsigned i = 0; i < m->count; i++) {
         const CryptoInsn *op = m->evidence[i];
@@ -4500,6 +4560,7 @@ static void load_decoder(void)
 
 static void scan_crypto(struct qemu_plugin_tb *tb)
 {
+    PROFILE_SCOPE(PROF_SCAN);
     size_t count = qemu_plugin_tb_n_insns(tb);
     CryptoRaw local[STACK_TB_INSNS];
     g_autofree CryptoRaw *extra = count > STACK_TB_INSNS ? g_new(CryptoRaw, count) : NULL;
@@ -4567,13 +4628,15 @@ static void scan_crypto(struct qemu_plugin_tb *tb)
         }
         if (!op->text || !*op->text || (i && op->pc != next)) {
             if (i >= start + 4)
-                crypto_software(ops + start, i - start, crypto_minimum, crypto_register_match, &block);
+                crypto_software(ops + start, i - start, crypto_minimum, crypto_spills,
+                                crypto_register_match, &block);
             start = i + (!op->text || !*op->text);
         }
         next = op->pc + op->size;
     }
     if (software && count >= start + 4)
-        crypto_software(ops + start, count - start, crypto_minimum, crypto_register_match, &block);
+        crypto_software(ops + start, count - start, crypto_minimum, crypto_spills,
+                        crypto_register_match, &block);
     if (block.refs) {
         crypto_instrument_block(block.refs);
         g_array_unref(block.refs);
@@ -4716,7 +4779,9 @@ static void scan_signatures(struct qemu_plugin_tb *tb, size_t count, uint64_t tb
 
 static void vcpu_tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
 {
+    PROFILE_SCOPE(PROF_TRANSLATE);
     (void)userdata;
+    if (G_UNLIKELY(map_enabled)) map_instrument(tb);
     if (G_UNLIKELY(crypto_enabled && STAT_LOAD(crypto_matches) < crypto_limit))
         scan_crypto(tb);
     /* With live controls a disabled anchor may be rearmed while this TB
@@ -4833,6 +4898,8 @@ static const char *explain_anchor(const AnchorConfig *ac)
 
 static void append_statistics(GString *json, uint32_t mask)
 {
+    if (profiler_enabled) append_profile(json);
+    if (map_enabled) append_map_stats(json);
     if (crypto_enabled) {
         uint64_t n = STAT_LOAD(crypto_matches);
         g_string_append_printf(json, ",\"crypto_matches\":%llu,\"crypto_limit_reached\":%s,"
@@ -5188,6 +5255,7 @@ static void plugin_atexit_cb(void *userdata)
         ac->stats.sampled_out = ac->stats.eligible -
                                 (ac->max_count ? ac->stride_selected : ac->stats.hits);
     }
+    if (map_enabled) map_publish();
     append_statistics(exit_json, configured_anchors);
     g_string_append_c(exit_json, '}');
     __atomic_store_n(&active_anchors, 0, __ATOMIC_RELAXED);
@@ -5208,6 +5276,12 @@ static void plugin_atexit_cb(void *userdata)
 #ifdef ANCHOR_WITH_CAPSTONE
     if (decoder.handle) dlclose(decoder.handle);
 #endif
+    if (filter_slots) {
+        int n = qemu_plugin_num_vcpus();
+        for (int i = 0; i < n; i++) clear_exclusion((unsigned)i);
+        qemu_plugin_scoreboard_free(filter_slots);
+        filter_slots = NULL;
+    }
     if (crypto_gate) {
         qemu_plugin_scoreboard_free(crypto_gate);
         crypto_gate = NULL;
@@ -5391,7 +5465,9 @@ static const struct { const char *key; bool *value; } global_flags[] = {
     { "dedup", &dedup_enabled }, { "entropy", &opt_entropy }, { "sha256", &opt_sha256 },
     { "fsync_every", &opt_fsync_every }, { "async_write", &opt_async_write },
     { "peb_walk", &peb_cfg.enabled }, { "crypto", &crypto_enabled },
-    { "crypto_compact", &crypto_compact }
+    { "crypto_compact", &crypto_compact }, { "crypto_spills", &crypto_spills },
+    { "profiler", &profiler_enabled },
+    { "exec_map", &map_enabled }, { "map_edges", &map_edges }, { "map_modules", &map_modules }
 };
 
 static const struct { const char *key; uint64_t *value; } offsets[] = {
@@ -5406,7 +5482,8 @@ static bool global_key(const char *key)
     static const char *const other[] = {
         "out", "dumpdir", "sock", "control", "report", "report_bytes",
         "guest_bits", "peb_ttl", "queue_bytes", "dedup_entries",
-        "crypto_limit", "crypto_min", "crypto_module", "crypto_process",
+        "crypto_limit", "crypto_min", "crypto_module", "crypto_process", "crypto_filter_ttl",
+        "map_from", "map_to", "map_limit", "map_edge_limit",
         "history_bytes", "write_retries", "retry_ms", "zstd_level", NULL
     };
     for (size_t i = 0; i < G_N_ELEMENTS(global_flags); i++)
@@ -5467,7 +5544,11 @@ static bool load_config_file(const char *path, GPtrArray *options)
 static bool parse_global(const char *key, const char *val)
 {
     for (size_t i = 0; i < G_N_ELEMENTS(global_flags); i++)
-        if (!strcmp(key, global_flags[i].key)) return parse_bool_opt(val, global_flags[i].value);
+        if (!strcmp(key, global_flags[i].key)) {
+            if (global_flags[i].value == &opt_sha256) sha256_configured = true;
+            if (global_flags[i].value == &opt_entropy) entropy_configured = true;
+            return parse_bool_opt(val, global_flags[i].value);
+        }
     for (size_t i = 0; i < G_N_ELEMENTS(offsets); i++) {
         if (!strcmp(key, offsets[i].key))
             return parse_u64_opt(val, offsets[i].value) && *offsets[i].value <= UINT32_MAX;
@@ -5487,6 +5568,18 @@ static bool parse_global(const char *key, const char *val)
         replace_string(control ? &control_path : &notify_sock_path, path);
     } else if (!strcmp(key, "guest_bits")) {
         return true; /* already applied before any explicit offsets */
+    } else if (!strcmp(key, "map_from")) {
+        return parse_u64_opt(val, &map_from);
+    } else if (!strcmp(key, "map_to")) {
+        return parse_u64_opt(val, &map_to);
+    } else if (!strcmp(key, "map_limit")) {
+        return parse_u64_opt(val, &map_limit) && map_limit && map_limit <= 65536;
+    } else if (!strcmp(key, "map_edge_limit")) {
+        return parse_u64_opt(val, &map_edge_limit) && map_edge_limit && map_edge_limit <= 262144;
+    } else if (!strcmp(key, "crypto_filter_ttl")) {
+        double seconds;
+        if (!parse_double_opt(val, &seconds) || seconds > 1) return false;
+        crypto_filter_ttl = (gint64)(seconds * 1e6);
     } else if (!strcmp(key, "peb_ttl")) {
         double seconds;
         if (!parse_double_opt(val, &seconds) || seconds * 1e6 >= 0x1p63) return false;
@@ -5933,13 +6026,23 @@ static int parse_options(int argc, char **argv, bool check_only)
         fprintf(stderr, "[anchor] crypto_module and crypto_process require peb_walk=1\n");
         return -1;
     }
-    if (!num_anchors && !crypto_enabled) {
-        fprintf(stderr, "[anchor] No anchors configured (specify sig=, va=, module= with rva= or crypto=1)\n");
+    if ((map_edges && !map_enabled) || map_from > map_to) {
+        fprintf(stderr, "[anchor] map_edges requires exec_map=1 and map_from must not exceed map_to\n");
+        return -1;
+    }
+    if (!num_anchors && !crypto_enabled && !map_enabled) {
+        fprintf(stderr, "[anchor] No anchors configured (specify sig=, va=, module= with rva=, crypto=1 or exec_map=1)\n");
         return -1;
     }
     for (int i = 0; i < num_anchors; i++)
         if (!validate_anchor(&anchors[i])) return -1;
     if (!link_anchors()) return -1;
+#ifdef ANCHOR_VIEWER_FILE
+    if (same_output(ANCHOR_VIEWER_FILE, log_path) || same_output(ANCHOR_VIEWER_FILE, report_path)) {
+        fprintf(stderr, "[anchor] Refusing to overwrite the external viewer\n");
+        return -1;
+    }
+#endif
     if (log_path) {
         struct stat out, config;
         if (!stat(log_path, &out)) {
@@ -5966,7 +6069,8 @@ static int parse_options(int argc, char **argv, bool check_only)
     }
     if (report_path) {
         if (!check_report(argc, argv)) return -1;
-        opt_sha256 = opt_entropy = true;
+        if (!sha256_configured) opt_sha256 = true;
+        if (!entropy_configured) opt_entropy = true;
     }
     if (check_only) return 0;
     if (!bind_control()) return -1;
@@ -6028,14 +6132,18 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
     }
     start_us = g_get_monotonic_time();
     callsite_pool = g_hash_table_new_full(callsite_hash, same_callsite, NULL, free_callsite_data);
+    if (map_enabled) map_init();
+    if (!system_emulation && (crypto_enabled || map_enabled || profiler_enabled))
+        qemu_plugin_register_vcpu_syscall_ret_cb(id, user_syscall_return, NULL);
     if (crypto_enabled) {
         if (!system_emulation) {
 #ifdef ANCHOR_WITH_CAPSTONE
             load_decoder();
 #endif
             crypto_slots = qemu_plugin_scoreboard_new(sizeof(uint64_t) * (CRYPTO_SLOTS + 1));
-            qemu_plugin_register_vcpu_syscall_ret_cb(id, crypto_syscall_return, NULL);
         }
+        if (system_emulation && peb_cfg.ttl_us && (crypto_module || crypto_process))
+            filter_slots = qemu_plugin_scoreboard_new(sizeof(CryptoExclusion));
         if (crypto_limit >= 3 && (system_emulation || !peb_cfg.enabled)) {
             crypto_batches = g_new0(CryptoReceipt, CRYPTO_RECEIPTS);
             if (system_emulation) crypto_gate = qemu_plugin_scoreboard_new(sizeof(uint64_t));
@@ -6062,7 +6170,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         trace_rings = g_ptr_array_new_with_free_func(g_free);
         trace_slots = qemu_plugin_scoreboard_new(sizeof(TraceSlot));
     }
-    if (trace_slots || thread_state || (crypto_slots && crypto_batches))
+    if (trace_slots || map_cursors || filter_slots || thread_state || (crypto_slots && crypto_batches))
         qemu_plugin_register_vcpu_exit_cb(id, vcpu_exit_cb, NULL);
     if (opt_async_write && needs_writer && !opt_fsync_every && queue_bytes_limit) {
         g_atomic_int_set(&writer_running, 1);
@@ -6082,9 +6190,21 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         g_string_append_printf(start_msg, ",\"crypto\":true,\"crypto_min\":\"%s\",\"crypto_limit\":%llu,"
                                "\"crypto_compact\":%s", crypto_levels[crypto_minimum],
                                (unsigned long long)crypto_limit, crypto_compact ? "true" : "false");
+        if (crypto_spills) g_string_append(start_msg, ",\"crypto_spills\":true");
         if (crypto_module) json_string(start_msg, "crypto_module", crypto_module);
         if (crypto_process) json_string(start_msg, "crypto_process", crypto_process);
+        if (filter_slots && crypto_filter_ttl)
+            g_string_append_printf(start_msg, ",\"crypto_filter_ttl_us\":%lld",
+                                   (long long)MIN(crypto_filter_ttl, peb_cfg.ttl_us));
     }
+    if (profiler_enabled) g_string_append(start_msg, ",\"profiler\":true");
+    if (map_enabled)
+        g_string_append_printf(start_msg, ",\"exec_map\":true,\"map_edges\":%s,\"map_modules\":%s,\"map_limit\":%llu,"
+                               "\"map_edge_limit\":%llu,\"map_from\":\"0x%llx\",\"map_to\":\"0x%llx\"",
+                               map_edges ? "true" : "false", map_modules ? "true" : "false",
+                               (unsigned long long)map_limit,
+                               (unsigned long long)map_edge_limit, (unsigned long long)map_from,
+                               (unsigned long long)map_to);
     g_string_append_c(start_msg, '}');
     log_json_line(start_msg->str);
     if (control_path) control_thread = g_thread_new("anchor-control", control_main, NULL);
@@ -6117,6 +6237,10 @@ int main(int argc, char **argv)
         if (crypto_enabled) printf(" crypto=1 crypto_min=%s crypto_limit=%llu crypto_compact=%d",
                                    crypto_levels[crypto_minimum], (unsigned long long)crypto_limit,
                                    (int)crypto_compact);
+        if (crypto_enabled && crypto_spills) printf(" crypto_spills=1");
+        if (map_enabled) printf(" exec_map=1 map_edges=%d map_limit=%llu", (int)map_edges,
+                                (unsigned long long)map_limit);
+        if (profiler_enabled) printf(" profiler=1");
         putchar('\n');
     }
     free_config();
@@ -6126,875 +6250,54 @@ int main(int argc, char **argv)
 
 /* An HTML5 document with optional end tags stays readable after exit=1
  * and across linux-user fork(). No guest-controlled text is executable. */
-static const char *const report_template[] = {
-    "<!doctype html>\n"
-    "<html lang=\"ru\"><head>\n"
-    "<meta charset=\"utf-8\">\n"
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
-    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\">\n"
-    "<title>Anchor · Отчёт QEMU</title>\n"
-    "<style>\n"
-    ":root{color-scheme:dark;--bg:#0b131e;--pane:#101d2a;--box:#152635;--line:#25394b;--fg:#e0eaf4;\n"
-    " --dim:#9bb2c6;--mint:#69e1bc;--blue:#8ebdf5;--amber:#f6bf7d;--red:#ff9b94;--mono:ui-monospace,\"DejaVu Sans Mono\",monospace}\n"
-    "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}\n"
-    "header,.row,.tools,.tabs,.bar,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}\n"
-    "header{height:74px;padding:0 28px;background:#0d1925;border-bottom:1px solid var(--line);gap:16px}\n"
-    "strong{font-weight:650}h1{font:700 22px var(--mono);letter-spacing:-.7px;margin:0}h2{font:600 23px/1.4 var(--mono);margin:0;overflow-wrap:anywhere}\n"
-    "h3,.label{font:600 11px/1.5 system-ui,sans-serif;text-transform:uppercase;letter-spacing:1.35px;color:var(--dim);margin:0}\n"
-    "header .label{border-left:1px solid #35485a;padding-left:17px}small,.dim,footer{color:var(--dim);font-size:12px}\n"
-    ".push{margin-left:auto}.mint{color:var(--mint)}.blue{color:var(--blue)}.warn{color:var(--amber)}.err{color:var(--red)}\n"
-    "code,pre,.mono,input#offset{font:13px/1.65 var(--mono);font-variant-numeric:tabular-nums}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}\n"
-    "button,select,input,.button{font:inherit;color:var(--fg);background:var(--box);border:1px solid #31495c;\n"
-    " border-radius:7px;max-width:100%;padding:7px 11px;line-height:20px;min-width:0}\n"
-    "button,.button,select{cursor:pointer}button:enabled:hover,.button:hover,select:hover{background:#20384a;border-color:#4b6b81}\n"
-    "button:disabled{opacity:.42;cursor:default}input:focus,button:focus-visible,select:focus,.button:focus-within{outline:2px solid var(--mint);outline-offset:1px}\n"
-    ".primary{color:#082b26;background:var(--mint);border-color:var(--mint);font-weight:650}.primary:enabled:hover,.primary:hover{background:#9befd3}\n"
-    "[hidden]{display:none!important}.file{position:absolute;height:1px;width:1px;opacity:0}\n"
-    "#notice{background:#332923;color:#ffcc91;padding:10px 24px;overflow-wrap:anywhere}\n"
-    "#compare{background:#152a36;border-bottom:1px solid #294452;padding:10px 24px}\n"
-    "main{display:grid;grid-template-columns:clamp(320px,26vw,410px) minmax(0,1fr);height:calc(100dvh - var(--top,74px))}\n"
-    "aside{background:#0e1a27;border-right:1px solid var(--line);min-height:0;display:flex;flex-direction:column}\n"
-    ".filters{display:grid;grid-template-columns:1fr 1fr;gap:9px;padding:19px;border-bottom:1px solid var(--line)}\n"
-    ".filters .row,.wide{grid-column:1/-1}.filters .row{padding-bottom:4px}.filters input,.filters select{width:100%;font-size:13px}\n"
-    "#list{overflow:auto;min-height:0;flex:1;scrollbar-color:#345064 transparent}\n"
-    ".item{display:grid;grid-template-columns:1fr auto;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid #203344;\n"
-    " padding:13px 18px 13px 20px;gap:4px 8px;border-radius:0;align-items:center;font-size:13px}\n"
-    ".item:hover{background:#172a38!important}.item[aria-current=true]{background:#18333d!important;box-shadow:inset 3px 0 var(--mint)}\n"
-    ".item .name{display:flex;gap:8px;align-items:center;min-width:0;font:600 13px var(--mono)}\n"
-    ".cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.item code{color:var(--dim);font-size:12px}\n"
-    ".item .n{color:var(--dim);font:12px var(--mono)}.item .addr{font:12px var(--mono);color:var(--dim)}\n"
-    ".finding{--tone:var(--mint)}.finding.exact{--tone:var(--blue)}.finding.partial{--tone:var(--amber)}.finding.hint{--tone:var(--dim)}\n"
-    ".finding .name,.finding .rule,.finding .grade{color:var(--tone)}\n"
-    ".item .rule{font:11px/1.5 var(--mono);letter-spacing:.25px}.item .level{font-size:11px;text-align:right}\n"
-    ".item.finding[aria-current=true]{box-shadow:inset 3px 0 var(--tone)}\n"
-    "#signals{display:grid;grid-template-columns:1fr 1fr;gap:9px}\n",
-    "#reason:not(:empty){border-left:3px solid var(--tone);background:var(--pane);padding:14px 18px;margin:6px 0 16px;border-radius:0 9px 9px 0}\n"
-    "#reason p{margin:8px 0 0;max-width:83ch;overflow-wrap:anywhere}#reason .rule{font-weight:600;overflow-wrap:anywhere}\n"
-    "#reason .grade{font-weight:550;font-size:13px}.op{color:#90e6ca;font-weight:600}\n"
-    ".asm .turn{background:#1c302f}.asm .turn .op,.asm .rotation{color:#f5ca94}\n"
-    ".asm td{padding:9px 14px}.asm .encoding{color:var(--dim);font-size:12px}.asm .rotation{font-size:12px;white-space:nowrap}\n"
-    ".asm tr:hover{background:#233b4a}.asm td:first-child{white-space:nowrap}\n"
-    "@media(max-width:980px){.asm .encoding{display:none}.asm td,.asm th{padding:8px}.asm td{font-size:12px}}\n"
-    "@media(max-width:760px){.asm .rotation{white-space:normal}.asm td:first-child{white-space:normal}.asm td{font-size:11px}\n"
-    " #signals{gap:6px}.filters:has(#signals:not([hidden])){padding:9px}.filters:has(#signals:not([hidden])) select{padding:4px 6px}}\n"
-    ".dot{height:7px;width:7px;border-radius:50%;background:currentColor;flex:none}\n",
-    "footer{padding:10px 18px;border-top:1px solid var(--line);gap:6px}footer button,.small{padding:3px 9px;font-size:12px}\n"
-    "article{overflow:auto;padding:24px clamp(18px,2.4vw,42px) 36px;scrollbar-color:#345064 transparent}\n"
-    "#focus{max-width:1240px;margin:auto}#headline{align-items:flex-start}#meta{margin:8px 0 16px;gap:7px 18px;color:var(--dim)}\n"
-    "#meta span,#links,#summary,#compare,#facts{overflow-wrap:anywhere}#links:not(:empty){margin-bottom:14px}\n"
-    ".badge{font:12px/1.6 var(--mono);background:#193238;color:var(--mint);padding:3px 8px;border:1px solid #295049;border-radius:5px}\n"
-    ".tabs{gap:20px;border-bottom:1px solid var(--line);margin:8px 0 19px}\n"
-    ".tabs button{padding:10px 0;background:none!important;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--dim)}\n"
-    ".tabs button[aria-selected=true]{color:var(--mint);border-color:var(--mint)}.tabs button:hover{color:white}\n"
-    ".box{border:1px solid var(--line);background:var(--pane);border-radius:11px;overflow:hidden;margin:15px 0}\n"
-    ".pad{padding:18px 20px}.bar{padding:13px 16px;border-bottom:1px solid var(--line);gap:10px}\n"
-    ".bar:last-child{border:0}.tools{gap:9px}.tools select{max-width:min(100%,300px)}\n"
-    "#summary{padding-top:10px}.path{font:12px/1.6 var(--mono);color:var(--dim);overflow-wrap:anywhere}\n"
-    ".hex-scroll{overflow:auto;padding:10px 0 14px;background:#0d1925}\n"
-    ".hexgrid{width:max-content;padding:0 18px;font:13px/1.83 var(--mono)}\n"
-    ".hexrow{display:flex;align-items:center}.hexrow .off{width:11ch;color:#83a3bc}\n"
-    ".hexrow .byte{display:inline-block;width:3ch;text-align:center;border-radius:3px}.hexrow .byte:nth-child(9){margin-right:1ch}\n"
-    ".hexrow .ascii{margin-left:3ch;white-space:pre;color:#a6c1d9}.hexrow:first-child{color:#7d9bb4;padding:2px 0 8px}\n"
-    ".changed{color:#ffd69d;background:#533b28}.hole{color:#ef9c9b;background:#392933}.legend{gap:8px;font-size:12px}\n"
-    "#offset{width:10ch;padding:4px 7px}.foot{padding:11px 16px;border-top:1px solid var(--line)}\n"
-    "table{border-collapse:collapse;width:100%;font:13px/1.6 var(--mono);text-align:left}td,th{padding:8px 16px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}\n"
-    "th{color:var(--dim);font:500 12px system-ui,sans-serif;background:#142332}tr:last-child td{border-bottom:0}\n"
-    "td:first-child{color:var(--blue)}tr.mod td:last-child{color:var(--amber)}.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:16px}\n"
-    ".cols .box{margin:0}.hint{padding:30px 20px;color:var(--dim)}.graph{flex:1;min-width:150px;height:53px;cursor:crosshair}\n"
-    ".graph line{stroke:#314656}.graph polyline{fill:none;stroke:var(--mint);stroke-width:1.7;vector-effect:non-scaling-stroke}\n"
-    ".graph circle{fill:var(--mint);stroke:var(--pane);stroke-width:1.5}.metrics{display:flex;align-items:center;gap:25px;padding:14px 18px}\n"
-    ".metrics strong{font:600 16px/1.7 var(--mono);display:block}.metrics .label{font-size:10px;letter-spacing:1px}\n"
-    "#raw{max-height:68vh;overflow:auto}#raw pre{font-size:12px}details summary{cursor:pointer;color:var(--blue)}\n"
-    "#message{font-size:13px;color:var(--amber);overflow-wrap:anywhere}#status{font:12px var(--mono);color:var(--dim)}\n"
-    "@media(max-width:980px){header{padding:0 16px;gap:12px}header .label{display:none}.metrics{gap:14px;flex-wrap:wrap}.tabs{gap:12px}}\n"
-    "@media(max-width:760px){header{height:auto;min-height:65px;padding:12px 14px;gap:9px}header #status{width:100%;order:4}\n"
-    "main{display:block;height:auto}aside{height:420px;max-height:60dvh;border-bottom:1px solid var(--line);border-right:0}\n"
-    ".filters{padding:13px;gap:6px}.item{padding:10px 15px}article{padding:18px 13px}h2{font-size:19px}.tabs{font-size:13px;gap:10px}\n",
-    ".metrics .graph{flex-basis:100%}.pad{padding:14px}.bar{padding:10px}.box{overflow:auto}header .button{font-size:13px}}\n"
-    "</style></head>\n"
-    "<body>\n"
-    "<header>\n"
-    "<svg width=\"33\" height=\"38\" viewBox=\"0 0 50 58\" fill=\"none\" stroke=\"#69e1bc\" stroke-width=\"3.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">\n"
-    "<circle cx=\"25\" cy=\"10\" r=\"6\"/><path d=\"M25 16v36M14 23h22M5 35q2 13 20 17 18-4 20-17M1 41l4-7 7 4m26 0 7-4 4 7\"/></svg>\n"
-    "<h1>anchor</h1><span class=\"label\">QEMU · TCG</span><span class=\"push\" id=\"status\"></span>\n"
-    "<label class=\"button\" title=\"Открыть другой отчёт HTML или лог JSONL\">Сравнить запуски<input class=\"file\" id=\"compareFile\" type=\"file\" accept=\".html,.htm,.jsonl,.ndjson\"></label>\n"
-    "</header>\n"
-    "<div id=\"compare\" class=\"row\" hidden><span id=\"comparison\"></span><button class=\"small push\" id=\"swap\">Поменять местами</button><button class=\"small\" id=\"removeCompare\">Закрыть</button></div>\n"
-    "<div id=\"notice\" role=\"alert\" hidden></div>\n"
-    "<main>\n"
-    "<aside>\n"
-    "<div class=\"filters\">\n"
-    "<div class=\"row\"><h3>События</h3><span class=\"push mono\" id=\"total\"></span><button class=\"small\" id=\"clear\">Сбросить</button></div>\n"
-    "<input class=\"wide\" type=\"search\" id=\"query\" placeholder=\"Якорь, адрес, инструкция…\" aria-label=\"Поиск по событиям\">\n"
-    "<select id=\"module\" aria-label=\"Модуль\"></select><select id=\"thread\" aria-label=\"Процесс и поток\"></select>\n"
-    "<select id=\"kind\" class=\"wide\" aria-label=\"Тип события\"><option value=\"\">Все события</option><option value=\"hit\">Якоря</option><option value=\"write\">Записи</option><option value=\"read\">Чтения</option><option value=\"error\">Ошибки</option></select>\n"
-    "<div id=\"signals\" class=\"wide\" hidden>\n"
-    "<select id=\"algorithm\" aria-label=\"Алгоритм\"></select><select id=\"confidence\" aria-label=\"Уверенность\"></select>\n"
-    "</div>\n"
-    "</div>\n"
-    "<div id=\"list\" aria-label=\"Лента событий\"></div>\n"
-    "<footer><span id=\"range\"></span><button class=\"push\" id=\"back\" aria-label=\"Назад\">←</button><button id=\"forward\" aria-label=\"Вперёд\">→</button></footer>\n"
-    "</aside>\n"
-    "<article id=\"details\"><div id=\"focus\">\n"
-    "<div id=\"headline\" class=\"row\"></div><div class=\"row\" id=\"meta\"></div><div id=\"links\" class=\"row\"></div>\n"
-    "<div id=\"reason\"></div>\n"
-    "<div id=\"tabs\" class=\"tabs\" role=\"tablist\"></div>\n"
-    "<div id=\"content\"></div>\n"
-    "<details id=\"stats\" class=\"box pad\"><summary>Статистика плагина</summary><pre></pre></details>\n"
-    "</div></article>\n"
-    "</main>\n"
-    "<noscript>Для просмотра отчёта включи JavaScript в браузере.</noscript>\n"
-    "<script id=\"engine\">\n"
-    "'use strict';\n"
-    "const tag = '<script type=\"application/json\" data-anchor>';\n"
-    "const maxImage = 512 * 1024 * 1024;\n"
-    "const fileName = path => String(path || '').split('/').pop();\n"
-    "const keyOf = h => [h.host_pid || 0, h.generation || 0, h.anchor, h.hit].join('/');\n"
-    "const isFinding = h => h.event === 'crypto_match';\n"
-    "const levels = {exact:'Точная инструкция', strong:'Сильное сходство', partial:'Частичное сходство', hint:'Общий признак'};\n"
-    "const anchorName = h => isFinding(h) ? h.crypto.algorithm : h.name || '#' + h.anchor;\n"
-    "const evidenceKey = (h, rip, bytes) => [h.host_pid || 0,h.cr3 || 0,rip,bytes].join('/');\n"
-    "function validFinding(h) {\n"
-    "  const x = h.crypto;\n"
-    "  return !!x && typeof x === 'object' && typeof x.rule_id === 'string' && typeof x.reason === 'string' &&\n"
-    "    typeof x.algorithm === 'string' && typeof x.confidence === 'string' && Object.hasOwn(levels,x.confidence) &&\n"
-    "    Number.isSafeInteger(h.match) && h.match > 0 && Array.isArray(x.evidence) &&\n"
-    "    x.evidence.length >= 1 && x.evidence.length <= 96 && x.evidence.every(v => v &&\n"
-    "      typeof v.rip === 'string' && /^0x[0-9a-f]{1,16}$/i.test(v.rip) && typeof v.disas === 'string' &&\n"
-    "      typeof v.bytes === 'string' && /^(?:[0-9a-f]{2}){1,16}$/i.test(v.bytes) &&\n"
-    "      (v.rol == null || ([32,64].includes(v.bits) && Number.isInteger(v.rol) && v.rol>=0 && v.rol<v.bits))) &&\n",
-    "    x.evidence[x.evidence.length-1].rip === h.rip;\n"
-    "}\n"
-    "const thread = h => (h.pid || h.host_pid || '—') + ' / ' + (h.tid || 'CPU ' + h.vcpu);\n"
-    "const pc = h => h.module && h.rva ? h.module + '+' + h.rva : h.rip || h.pc || '—';\n"
-    "const dumpList = h => !h ? [] : [\n"
-    "  ...(h.dump_error || h.dump_va ? [['', h]] : []), ...Object.entries(h.dumps || {})\n"
-    "];\n"
-    "const dumpAt = (h, name) => new Map(dumpList(h)).get(name);\n"
-    "const hex = n => n.toString(16).padStart(2, '0');\n"
-    "const hexText = bytes => Array.from(bytes, hex).join('');\n"
-    "const validSize = n => Number.isSafeInteger(n) && n >= 0 && n <= maxImage;\n"
-    "function locationKey(h) {\n"
-    "  if (isFinding(h)) return JSON.stringify(['crypto',h.crypto.rule_id,pc(h).toLowerCase()]);\n"
-    "  return JSON.stringify([anchorName(h), h.access || 'hit', pc(h).toLowerCase()]);\n"
-    "}\n"
-    "function regValue(h, name) {\n"
-    "  const value = h.regs && h.regs[name];\n"
-    "  if (!h.module || !value) return value;\n"
-    "  if (['rip','eip','ip'].includes(name) && h.rva) return pc(h).toLowerCase();\n",
-    "  if (!/^0x[0-9a-f]{1,16}$/i.test(h.module_base) || !Number.isSafeInteger(h.module_size) || !/^0x[0-9a-f]{1,16}$/i.test(value)) return value;\n"
-    "  const rva = BigInt(value) - BigInt(h.module_base);\n"
-    "  return rva >= 0 && rva < h.module_size ? h.module.toLowerCase() + '+0x' + rva.toString(16) : value;\n"
-    "}\n"
-    "function availability(d) {\n"
-    "  const m = d.page_map;\n"
-    "  return !m || /^A+={0,2}$/.test(m.unreadable) ? '' : [m.first_offset,m.count,m.unreadable].join('/');\n"
-    "}\n"
-    "function differences(a, b) {\n"
-    "  const changes = [];\n"
-    "  if (!b) return ['нет пары'];\n"
-    "  if (isFinding(a)) {\n"
-    "    if (a.crypto.confidence !== b.crypto.confidence) changes.push('уверенность');\n"
-    "    const bytes = x => x.crypto.evidence.map(v => v.bytes).join('/');\n"
-    "    if (bytes(a) !== bytes(b)) changes.push('инструкции');\n"
-    "    return changes;\n"
-    "  }\n"
-    "  if (a.access) {\n"
-    "    for (const k of ['offset', 'size', 'value_hex', 'previous_hex']) {\n"
-    "      if (a[k] !== b[k]) changes.push(k);\n"
-    "    }\n"
-    "  }\n"
-    "  for (const k of new Set([...Object.keys(a.regs || {}), ...Object.keys(b.regs || {})])) {\n"
-    "    if (regValue(a, k) !== regValue(b, k)) changes.push(k);\n"
-    "  }\n"
-    "  for (const field of ['values','saved']) {\n"
-    "    const x = a[field] || {}, y = b[field] || {};\n"
-    "    for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) {\n"
-    "      if (x[k] !== y[k]) changes.push(field + '.' + k);\n"
-    "    }\n"
-    "  }\n"
-    "  if (a.onchange !== b.onchange) changes.push('onchange');\n"
-    "  const names = new Set([...dumpList(a), ...dumpList(b)].map(([name]) => name));\n"
-    "  for (const name of names) {\n"
-    "    const x = dumpAt(a, name), y = dumpAt(b, name);\n"
-    "    if (!x || !y || x.dump_error !== y.dump_error || x.captured_len !== y.captured_len ||\n"
-    "        (x.sha256 && y.sha256 ? x.sha256 !== y.sha256 : x.xxh64 !== y.xxh64) ||\n"
-    "        availability(x) !== availability(y)) {\n"
-    "      changes.push(name || 'дамп');\n"
-    "    }\n"
-    "  }\n"
-    "  return changes;\n"
-    "}\n"
-    "function pairRuns(a, b) {\n"
-    "  const buckets = new Map(), pairs = new Map(), used = new Set();\n"
-    "  for (const h of b.rows) {\n"
-    "    const k = locationKey(h);\n"
-    "    if (!buckets.has(k)) buckets.set(k, {list: [], next: 0});\n"
-    "    buckets.get(k).list.push(h);\n"
-    "  }\n"
-    "  for (const h of a.rows) {\n"
-    "    const v = buckets.get(locationKey(h));\n"
-    "    const other = v && v.list[v.next++];\n"
-    "    if (other) used.add(other);\n"
-    "    pairs.set(h, {other, changes: differences(h, other)});\n"
-    "  }\n"
-    "  return {pairs, extra: b.rows.filter(h => !used.has(h))};\n"
-    "}\n"
-    "class Run {\n"
-    "  constructor() {\n"
-    "    this.rows = []; this.files = new Map(); this.parts = new Map(); this.local = new Map();\n"
-    "    this.byHit = new Map(); this.tails = new Map(); this.prev = new Map(); this.next = new Map();\n"
-    "    this.exits = []; this.start = null; this.bad = 0;\n"
-    "    this.findings = []; this.related = new Map();\n"
-    "  }\n"
-    "  add(row) {\n"
-    "    if (!row || typeof row.event !== 'string') throw Error('Нет поля event');\n"
-    "    if (row.event === 'snapshot_data') {\n"
-    "      if (!this.parts.has(row.file)) this.parts.set(row.file, []);\n"
-    "      this.parts.get(row.file).push(row);\n"
-    "    } else if (row.event === 'plugin_start') {\n"
-    "      if (!Number.isSafeInteger(row.ts)) throw Error('Нет времени начала');\n"
-    "      this.start = row;\n"
-    "    }\n"
-    "    else if (row.event === 'plugin_exit') this.exits.push(row);\n"
-    "    else if (row.event === 'history_after') {\n"
-    "      if (!Array.isArray(row.history_after)) throw Error('Нет блоков');\n"
-    "      this.tails.set(keyOf(row), row);\n"
-    "    }\n"
-    "    else if (isFinding(row) || row.event === 'anchor_hit' || row.event === 'memory_access') {\n"
-    "      if (!Number.isSafeInteger(row.ts) || typeof row.rip !== 'string' ||\n"
-    "          (isFinding(row) ? !validFinding(row) : !Number.isSafeInteger(row.hit) || !Number.isSafeInteger(row.anchor)) ||\n"
-    "          [row.name,row.module,row.rva,row.process].some(s => s != null && typeof s !== 'string') ||\n"
-    "          dumpList(row).some(([, d]) => !d || typeof d !== 'object') ||\n"
-    "          (row.history && !Array.isArray(row.history)) || (row.callstack && !Array.isArray(row.callstack))) {\n"
-    "        throw Error('Неверное событие');\n"
-    "      }\n"
-    "      this.rows.push(row);\n",
-    "      if (isFinding(row)) { this.findings.push(row); return; }\n"
-    "      if (row.event === 'anchor_hit') this.byHit.set(keyOf(row), row);\n"
-    "      for (const [, d] of dumpList(row)) {\n"
-    "        if (!d || !d.dump_path) continue;\n"
-    "        const name = fileName(d.dump_path);\n"
-    "        this.files.set(name, this.files.has(name) ? null : d);\n"
-    "      }\n"
-    "    }\n"
-    "  }\n"
-    "  finish() {\n"
-    "    this.rows.sort((a, b) => a.ts - b.ts || (a.anchor ?\? -1) - (b.anchor ?\? -1) ||\n"
-    "      (a.hit || a.match) - (b.hit || b.match) || (a.watch_event || 0) - (b.watch_event || 0));\n"
-    "    if (this.findings.length && this.byHit.size) {\n"
-    "      // Only index instructions for which there is an actual anchor. Compare\n"
-    "      // the instruction bytes too, since an address can be reused by new code.\n"
-    "      const wanted = new Map();\n"
-    "      for (const h of this.byHit.values()) if (h.insn_hex)\n"
-    "        wanted.set(evidenceKey(h, h.rip, h.insn_hex), []);\n"
-    "      for (const h of this.findings) for (const v of h.crypto.evidence) {\n"
-    "        const links = wanted.get(evidenceKey(h,v.rip,v.bytes));\n"
-    "        if (links) links.push(h);\n"
-    "      }\n"
-    "      for (const h of this.byHit.values()) {\n"
-    "        const links = wanted.get(evidenceKey(h,h.rip,h.insn_hex));\n"
-    "        if (links && links.length) this.related.set(h,links);\n"
-    "      }\n"
-    "    }\n"
-    "    const last = new Map();\n"
-    "    for (const h of this.rows) {\n"
-    "      if (h.access || isFinding(h)) continue;\n"
-    "      const k = [h.host_pid, h.generation, h.anchor, h.cr3, thread(h)].join('/');\n"
-    "      if (last.has(k)) this.prev.set(h, last.get(k));\n"
-    "      last.set(k, h);\n"
-    "      const source = this.source(h);\n"
-    "      if (source) this.next.set(source,h);\n"
-    "    }\n"
-    "    return this;\n"
-    "  }\n"
-    "  source(h) {\n"
-    "    if (h.access) return this.byHit.get(keyOf(h));\n"
-    "    if (!h.linked_hit) return;\n"
-    "    return this.byHit.get(keyOf({host_pid:h.host_pid, generation:h.linked_generation,\n"
-    "                                 anchor:h.linked_anchor, hit:h.linked_hit}));\n"
-    "  }\n"
-    "}\n"
-    "function parseRun(text) {\n"
-    "  const run = new Run();\n"
-    "  for (let line of text.split('\\n')) {\n"
-    "    if (line.startsWith(tag) && line.trimEnd().endsWith('<' + '/script>')) {\n"
-    "      line = line.trimEnd().slice(tag.length, -9);\n"
-    "    } else if (!line.trimStart().startsWith('{\"')) continue;\n"
-    "    try { run.add(JSON.parse(line)); } catch (_) { run.bad++; }\n"
-    "  }\n"
-    "  if (!run.start && !run.rows.length) throw Error('Выбери HTML или JSONL от Anchor');\n"
-    "  return run.finish();\n"
-    "}\n"
-    "function unreadable(d) {\n"
-    "  const m = d.page_map;\n"
-    "  if (!m) return () => false;\n"
-    "  const bits = atob(m.unreadable);\n"
-    "  if (m.page_size !== 4096 || !validSize(m.first_offset) || m.first_offset >= 4096 ||\n"
-    "      !validSize(m.count) || m.count !== Math.ceil((m.first_offset + (d.req_len || d.captured_len)) / 4096) ||\n"
-    "      bits.length !== Math.ceil(m.count / 8)) throw Error('Повреждена карта страниц');\n"
-    "  return i => {\n"
-    "    const page = Math.floor((m.first_offset + i) / 4096);\n"
-    "    return !!(bits.charCodeAt(page >> 3) & (1 << (page & 7)));\n"
-    "  };\n"
-    "}\n"
-    "async function payload(run, d) {\n"
-    "  const name = fileName(d.dump_path), n = d.dumped_len;\n"
-    "  if (!validSize(n) || n > d.captured_len) throw Error('Неверный размер ' + name);\n"
-    "  const parts = run.parts.get(name);\n"
-    "  if (parts || !n) {\n"
-    "    const data = new Uint8Array(n);\n"
-    "    let pos = 0;\n"
-    "    for (const chunk of parts || []) {\n"
-    "      if (chunk.offset !== pos || typeof chunk.data !== 'string' || chunk.data.length > 262144) {\n"
-    "        throw Error('Неверный фрагмент ' + name);\n"
-    "      }\n"
-    "      const raw = atob(chunk.data);\n"
-    "      if (!raw.length || pos + raw.length > n) throw Error('Лишние байты в ' + name);\n"
-    "      for (let i = 0; i < raw.length; i++) data[pos++] = raw.charCodeAt(i);\n"
-    "    }\n"
-    "    if (pos !== n) throw Error('Неполный файл ' + name);\n"
-    "    return data;\n"
-    "  }\n"
-    "  const plain = name.endsWith('.zst') && run.local.get(name.slice(0, -4));\n"
-    "  const file = plain || run.local.get(name);\n"
-    "  if (!file) throw Error('Добавь файл ' + name + ' через «Выбрать дампы»');\n"
-    "  let stream = file.stream();\n",
-    "  if (!plain && d.compression === 'zstd') {\n"
-    "    try { stream = stream.pipeThrough(new DecompressionStream('zstd')); }\n"
-    "    catch (_) { throw Error('Распакуй ' + name + ' и добавь файл без .zst'); }\n"
-    "  }\n"
-    "  const reader = stream.getReader(), data = new Uint8Array(n);\n"
-    "  let pos = 0;\n"
-    "  for (;;) {\n"
-    "    const {value, done} = await reader.read();\n"
-    "    if (done) break;\n"
-    "    if (pos + value.length > n) { await reader.cancel(); throw Error('Файл длиннее ожидаемого'); }\n",
-    "    data.set(value, pos); pos += value.length;\n"
-    "  }\n"
-    "  if (pos !== n) throw Error('Неполный файл ' + name);\n"
-    "  return data;\n"
-    "}\n"
-    "async function restore(run, d) {\n"
-    "  if (!d || d.dump_error) throw Error(d && d.dump_error || 'Нет дампа');\n"
-    "  const len = d.captured_len, chain = [], visited = new Set();\n"
-    "  if (!len || !validSize(len)) throw Error('Неверный размер снимка');\n"
-    "  for (let p = d; ; ) {\n"
-    "    if (!p) throw Error('Не найдена база снимка');\n"
-    "    if (visited.has(p)) throw Error('Цикл в цепочке снимков');\n"
-    "    visited.add(p);\n"
-    "    if (p.captured_len !== len) throw Error('Не совпадает размер базы');\n"
-    "    if (p.dedup_of) { p = run.files.get(p.dedup_of); continue; }\n"
-    "    if (!p.dump_path || run.files.get(fileName(p.dump_path)) !== p) throw Error('Неоднозначное имя дампа');\n"
-    "    chain.push(p);\n"
-    "    if (p.snapshot_kind !== 'delta') break;\n"
-    "    p = run.files.get(p.base_path);\n"
-    "  }\n"
-    "  const full = chain.pop();\n"
-    "  if (full.dumped_len !== len) throw Error('Неверный размер полного снимка');\n"
-    "  const bytes = await payload(run, full);\n"
-    "  while (chain.length) {\n"
-    "    const part = chain.pop(), patch = await payload(run, part);\n"
-    "    let pos = 0, end = 0;\n"
-    "    if (!Array.isArray(part.changed_ranges)) throw Error('Нет индекса дельты');\n"
-    "    for (const r of part.changed_ranges) {\n"
-    "      if (!validSize(r.off) || !validSize(r.len) || !r.len || r.off < end ||\n"
-    "          r.off + r.len > len || pos + r.len > patch.length) throw Error('Неверный диапазон дельты');\n"
-    "      bytes.set(patch.subarray(pos, pos + r.len), r.off);\n"
-    "      pos += r.len; end = r.off + r.len;\n"
-    "    }\n"
-    "    if (pos !== patch.length || pos !== part.changed_bytes) throw Error('Неверная длина дельты');\n"
-    "  }\n"
-    "  if (d.sha256) {\n"
-    "    if (!globalThis.crypto || !crypto.subtle) throw Error('Открой отчёт локально для проверки SHA-256');\n"
-    "    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));\n"
-    "    if (hexText(digest) !== d.sha256) throw Error('Не совпадает SHA-256 снимка');\n"
-    "  }\n"
-    "  return {bytes, hole:unreadable(d)};\n"
-    "}\n"
-    "</script>\n"
-    "<script id=\"viewer\">\n"
-    "'use strict';\n"
-    "document.addEventListener('DOMContentLoaded', () => {\n"
-    "  const $ = id => document.getElementById(id);\n"
-    "  const el = (tagName, cls, value) => {\n"
-    "    const item = document.createElement(tagName);\n"
-    "    if (cls) item.className = cls;\n"
-    "    if (value !== undefined) item.textContent = value;\n"
-    "    return item;\n"
-    "  };\n"
-    "  const button = (text, fn, cls) => {\n"
-    "    const b = el('button', cls, text);\n"
-    "    b.onclick = fn;\n"
-    "    return b;\n"
-    "  };\n"
-    "  const fmt = n => Number(n).toLocaleString('ru-RU');\n"
-    "  const label = h => anchorName(h) + ' · ' + (isFinding(h) ? h.match : h.hit);\n"
-    "  const type = h => isFinding(h) ? 'Криптография' : h.access === 'write' ? 'Запись' : h.access ? 'Чтение' : 'Якорь';\n"
-    "  const hasError = h => h.watch_error || h.link_error || dumpList(h).some(([, d]) => d.dump_error);\n"
-    "  const info = s => { $('notice').textContent = s; $('notice').hidden = !s; resize(); };\n"
-    "  const resize = () => document.documentElement.style.setProperty('--top', $('notice').offsetHeight +\n"
-    "    $('compare').offsetHeight + document.querySelector('header').offsetHeight + 'px');\n"
-    "  const mainRun = new Run();\n"
-    "  for (const script of document.querySelectorAll('script[data-anchor]')) {\n"
-    "    try { mainRun.add(JSON.parse(script.textContent)); } catch (_) { mainRun.bad++; }\n"
-    "    script.remove();\n"
-    "  }\n"
-    "  mainRun.finish();\n"
-    "  let active = mainRun, second = null, comparison, selected, matched, filtered = [], page = 0;\n"
-    "  let tab = '', stream = '', rendering = 0, importId = 0, importedName = '';\n",
-    "  const pageSize = 100;\n"
-    "  const now = h => ' +' + ((h.ts - (active.start || active.rows[0]).ts) / 1000).toFixed(3) + ' мс';\n"
-    "  function populate(id, title, values) {\n"
-    "    const select = $(id);\n"
-    "    select.replaceChildren(new Option(title, ''));\n"
-    "    const counts = new Map();\n"
-    "    for (const s of values) if (s) counts.set(s, (counts.get(s) || 0) + 1);\n"
-    "    for (const [s, n] of counts) select.add(new Option(s + ' (' + n + ')', s));\n"
-    "    select.disabled = !counts.size;\n"
-    "  }\n"
-    "  function load(preferred) {\n"
-    "    comparison = second ? pairRuns(active, second) : null;\n"
-    "    $('compare').hidden = !comparison;\n"
-    "    $('status').textContent = 'Срабатывания ' + fmt(active.byHit.size) + '  ·  Память ' +\n"
-    "      fmt(active.rows.length - active.byHit.size - active.findings.length) +\n"
-    "      (active.findings.length ? '  ·  Криптография ' + fmt(active.findings.length) : '');\n"
-    "    $('status').title = active.start ? new Date(active.start.ts / 1000).toLocaleString('ru-RU') : '';\n"
-    "    if (comparison) {\n"
-    "      const pairs = [...comparison.pairs.values()];\n"
-    "      $('comparison').textContent = (active === mainRun ? 'A ↔ B' : 'B ↔ A') + '  ·  ' + importedName +\n"
-    "        '  ·  с отличиями ' + fmt(pairs.filter(x => x.other && x.changes.length).length) +\n"
-    "        '  ·  без пары здесь ' + fmt(pairs.filter(x => !x.other).length) + '  ·  там ' + fmt(comparison.extra.length);\n"
-    "    }\n"
-    "    $('kind').querySelectorAll('[data-compare], [data-finding]').forEach(x => x.remove());\n"
-    "    const findings = active.findings;\n"
-    "    $('signals').hidden = !findings.length;\n"
-    "    if (findings.length) {\n"
-    "      const option = new Option('Криптография (' + fmt(findings.length) + ')','crypto');\n"
-    "      option.dataset.finding = '1';\n"
-    "      $('kind').add(option,1);\n"
-    "      populate('algorithm','Все алгоритмы',findings.map(h => h.crypto.algorithm));\n"
-    "      populate('confidence','Все уровни',findings.map(h => levels[h.crypto.confidence]));\n"
-    "    }\n"
-    "    if (second) for (const [k,v] of [['diff','Есть отличия'], ['missing','Нет пары']]) {\n"
-    "      const option = new Option(v, k); option.dataset.compare = '1'; $('kind').add(option);\n"
-    "    }\n"
-    "    populate('module', 'Все модули', active.rows.map(h => h.module));\n"
-    "    populate('thread', 'Все потоки', active.rows.map(thread));\n"
-    "    $('stats').querySelector('pre').textContent = JSON.stringify([active.start, ...active.exits].filter(Boolean), null, 2);\n"
-    "    $('stats').hidden = !active.start && !active.exits.length;\n"
-    "    const bad = active.bad + (second ? second.bad : 0);\n"
-    "    const warnings = [];\n"
-    "    if (bad) warnings.push('Не удалось прочитать записей ' + bad + '.');\n"
-    "    if (active.exits.some(x => x.crypto_limit_reached)) warnings.push('Достигнут лимит находок crypto_limit.');\n"
-    "    if (active.exits.some(x => x.crypto_site_overflow)) warnings.push('Часть кода не проверена из-за лимита мест наблюдения.');\n"
-    "    info(warnings.join(' '));\n"
-    "    clear(preferred);\n"
-    "  }\n"
-    "  function clear(preferred) {\n"
-    "    for (const id of ['query', 'kind', 'thread', 'module', 'algorithm', 'confidence']) $(id).value = '';\n"
-    "    filter(preferred);\n"
-    "  }\n"
-    "  function filter(preferred) {\n"
-    "    const q = $('query').value.toLowerCase().trim(), m = $('module').value, t = $('thread').value, k = $('kind').value;\n"
-    "    const alg = $('algorithm').value, grade = $('confidence').value;\n"
-    "    filtered = active.rows.filter(h => {\n"
-    "      const c = isFinding(h) && h.crypto;\n"
-    "      if ((alg && (!c || alg !== c.algorithm)) || (grade && (!c || grade !== levels[c.confidence]))) return false;\n"
-    "      if ((m && h.module !== m) || (t && thread(h) !== t)) return false;\n"
-    "      if (k === 'error') { if (!hasError(h)) return false; }\n"
-    "      else if (k === 'diff' || k === 'missing') {\n"
-    "        const pair = comparison.pairs.get(h);\n"
-    "        if (k === 'diff' ? !pair.other || !pair.changes.length : pair.other) return false;\n"
-    "      } else if (k && k !== (c ? 'crypto' : h.access || 'hit')) return false;\n",
-    "      if (q && c && ([c.rule_id,c.algorithm,c.reason,levels[c.confidence]].join(' ').toLowerCase().includes(q) ||\n"
-    "          c.evidence.some(v => [v.rip,v.disas,v.bytes].join(' ').toLowerCase().includes(q)))) return true;\n"
-    "      return !q || [anchorName(h), h.rip, pc(h), h.process, h.disas, h.symbol, h.access_va, h.dump_va,\n"
-    "        h.value_hex, h.pid, h.tid, h.hit, ...dumpList(h).map(([name]) => name)].join(' ').toLowerCase().includes(q);\n"
-    "    });\n"
-    "    const h = filtered.includes(preferred) ? preferred : filtered[0];\n"
-    "    page = Math.max(0, Math.floor(filtered.indexOf(h) / pageSize));\n"
-    "    list(h);\n"
-    "  }\n"
-    "  function list(h) {\n"
-    "    $('list').replaceChildren(); $('list').scrollTop = 0;\n"
-    "    const start = page * pageSize, end = Math.min(filtered.length, start + pageSize);\n"
-    "    $('total').textContent = fmt(filtered.length) + ' / ' + fmt(active.rows.length);\n"
-    "    $('range').textContent = filtered.length ? fmt(start + 1) + '–' + fmt(end) + ' из ' + fmt(filtered.length) : 'Нет событий';\n"
-    "    $('back').disabled = page === 0;\n"
-    "    $('forward').disabled = end === filtered.length;\n",
-    "    for (const row of filtered.slice(start, end)) {\n"
-    "      const b = button('', () => select(row), 'item');\n"
-    "      b.dataset.index = String($('list').childElementCount + start);\n"
-    "      const n = el('span', 'name');\n"
-    "      const color = hasError(row) ? 'err' : isFinding(row) ? 'grade' : row.access === 'write' ? 'warn' : row.access ? 'blue' : 'mint';\n"
-    "      n.append(el('span', 'dot ' + color), el('span', 'cut', row.access ? type(row) + ' +' + row.offset : label(row)));\n"
-    "      const pair = comparison && comparison.pairs.get(row);\n"
-    "      const flag = pair && pair.changes.length ? (pair.other ? ' ≠' : ' ∅') : '';\n"
-    "      b.append(n, el('span', 'n', now(row) + flag), el('span', 'addr cut', pc(row)),\n"
-    "               el('code', '', row.tid ? 'TID ' + row.tid : 'CPU ' + row.vcpu));\n"
-    "      if (isFinding(row)) {\n"
-    "        const c = row.crypto;\n"
-    "        b.classList.add('finding',c.confidence);\n"
-    "        b.append(el('span','rule cut',c.rule_id),el('span','level grade',levels[c.confidence]));\n"
-    "        b.title = c.reason;\n"
-    "      }\n"
-    "      $('list').append(b);\n"
-    "    }\n"
-    "    select(h || filtered[start]);\n"
-    "  }\n"
-    "  function jump(h) {\n"
-    "    const idx = filtered.indexOf(h);\n"
-    "    if (idx < 0) return clear(h);\n"
-    "    if (Math.floor(idx / pageSize) !== page) { page = Math.floor(idx / pageSize); list(h); }\n"
-    "    else select(h);\n"
-    "  }\n"
-    "  function select(h) {\n"
-    "    selected = h;\n"
-    "    const pair = h && comparison && comparison.pairs.get(h);\n"
-    "    matched = pair ? pair.other : active.prev.get(h);\n"
-    "    for (const b of $('list').children) {\n"
-    "      const chosen = filtered[Number(b.dataset.index)] === h;\n"
-    "      b.setAttribute('aria-current', chosen);\n"
-    "      if (chosen) {\n"
-    "        const list = $('list'), r = b.getBoundingClientRect(), l = list.getBoundingClientRect();\n"
-    "        if (r.bottom > l.bottom) list.scrollTop += r.bottom - l.bottom;\n"
-    "        if (r.top < l.top) list.scrollTop -= l.top - r.top;\n"
-    "      }\n"
-    "    }\n"
-    "    $('details').scrollTop = 0;\n"
-    "    for (const id of ['headline', 'meta', 'links', 'reason', 'tabs', 'content']) $(id).replaceChildren();\n"
-    "    rendering++;\n"
-    "    if (!h) {\n"
-    "      $('content').append(el('div', 'box hint', active.rows.length ? 'По этим фильтрам событий нет.' :\n"
-    "        active.start && active.start.crypto ? 'Совпадений нет. Проверь фильтры, уровень crypto_min и доступность инструкций.' :\n"
-    "        'Якоря не сработали. Счётчики по каждому якорю есть в статистике плагина.'));\n"
-    "      return;\n"
-    "    }\n"
-    "    const c = isFinding(h) && h.crypto;\n"
-    "    $('headline').append(el('h2','',c ? c.algorithm : pc(h)),\n"
-    "      el('span','badge',c ? (c.confidence === 'exact' ? 'Инструкция' : c.confidence === 'hint' ? 'Операция' : 'Гипотеза') +\n"
-    "        ' · ' + h.match : type(h) + ' · ' + label(h)),el('span','push dim mono',now(h)));\n"
-    "    if (c) {\n"
-    "      const panel = $('reason'), bar = el('div','row');\n"
-    "      panel.className = 'finding ' + c.confidence;\n"
-    "      bar.append(el('code','rule',c.rule_id), el('span','grade',levels[c.confidence]));\n"
-    "      panel.append(bar,el('p','',c.reason));\n"
-    "      if (c.confidence === 'exact') panel.append(el('p','dim','Совпала инструкция. Её могут применять и в других алгоритмах.'));\n"
-    "    }\n"
-    "    const fields = [h.process, c && pc(h), h.module && h.rip, !c && h.disas, h.symbol, 'CPU ' + h.vcpu,\n"
-    "      h.pid && 'PID ' + h.pid, h.tid && 'TID ' + h.tid, h.host_pid && 'QEMU ' + h.host_pid,\n"
-    "      h.onchange && 'onchange ' + (h.previous_value ? h.previous_value + ' → ' : '') + h.onchange,\n"
-    "      h.watch_error, h.link_error];\n"
-    "    if (!h.access && h.watch_va) fields.push('watch ' + h.watch_va + ' · ' + fmt(h.watch_len) + ' Б');\n"
-    "    for (const f of fields) if (f) $('meta').append(el('span','mono',f));\n"
-    "    if (pair) $('links').append(el('span', pair.changes.length ? 'warn' : 'mint',\n"
-    "      pair.other ? 'Пара ' + pc(pair.other) + ' · ' + label(pair.other) +\n"
-    "        (pair.changes.length ? '  ·  Отличия: ' + pair.changes.join(', ') : '  ·  Совпадает') : 'Во втором запуске нет пары'));\n"
-    "    for (const [title, dest] of [['К якорю',active.source(h)], ['К выходу',active.next.get(h)]]) {\n"
-    "      if (dest) $('links').append(button(title + ' · ' + label(dest), () => jump(dest), 'small'));\n",
-    "    }\n"
-    "    for (const dest of active.related.get(h) || [])\n"
-    "      $('links').append(button(dest.crypto.algorithm + ' · ' + dest.crypto.rule_id, () => jump(dest), 'small'));\n"
-    "    const names = [];\n"
-    "    if (c) names.push(['evidence','Инструкции · ' + c.evidence.length]);\n"
-    "    if (h.access) names.push(['access','Доступ к памяти']);\n"
-    "    if (dumpList(h).length) names.push(['memory','Память']);\n"
-    "    if (h.regs || h.values || h.saved) names.push(['regs','Регистры и значения']);\n"
-    "    if (h.callstack || h.stack || h.history || h.history_after_requested) names.push(['trace','Стек и путь']);\n"
-    "    names.push(['json','JSON']);\n",
-    "    if (c || !names.some(x => x[0] === tab) || tab === 'access') tab = names[0][0];\n"
-    "    for (const [id, title] of names) {\n"
-    "      const b = button(title, () => { tab = id; draw(); });\n"
-    "      b.dataset.tab = id; b.setAttribute('role','tab'); $('tabs').append(b);\n"
-    "    }\n"
-    "    draw();\n"
-    "  }\n"
-    "  function draw() {\n"
-    "    const body = $('content'), h = selected, token = ++rendering;\n"
-    "    body.replaceChildren();\n"
-    "    for (const b of $('tabs').children) b.setAttribute('aria-selected', b.dataset.tab === tab);\n"
-    "    if (tab === 'memory') memory(h, token).catch(e => {\n"
-    "      if (token === rendering) body.append(el('p','err',e.message));\n"
-    "    });\n"
-    "    if (tab === 'evidence') {\n"
-    "      const turns = h.crypto.evidence.some(x => x.rol != null || x.unknown_shuffle);\n"
-    "      const box = el('div','box asm'), t = el('table'), head = el('tr');\n"
-    "      for (const name of ['Адрес','Инструкция','Байты',...(turns ? ['Поворот влево'] : [])])\n"
-    "        head.append(el('th',name === 'Байты' ? 'encoding' : '',name));\n"
-    "      t.append(head);\n"
-    "      for (const v of h.crypto.evidence) {\n"
-    "        const turn = v.rol != null || v.unknown_shuffle;\n"
-    "        const line = el('tr', turn ? 'turn' : ''), asm = el('td','');\n"
-    "        const mnemonic = v.disas.trim().split(/\\s+/)[0];\n"
-    "        asm.append(el('span','op',mnemonic), document.createTextNode(v.disas.trim().slice(mnemonic.length)));\n"
-    "        const amount = v.unknown_shuffle ? 'Маска неизвестна' : v.rol != null ? v.rol + ' из ' + v.bits + ' бит' : '';\n"
-    "        line.append(el('td','',v.rip),asm,el('td','encoding',v.bytes.match(/../g).join(' ')));\n"
-    "        if (turns) line.append(el('td','rotation',amount));\n"
-    "        t.append(line);\n"
-    "      }\n"
-    "      box.append(t);\n"
-    "      body.append(box,el('p','dim','Показаны инструкции, по которым сработало правило. Адрес события соответствует последней из них.'));\n"
-    "      if (active.start && active.start.crypto_compact) body.append(el('p','dim','Компактный режим · один пример на правило в блоке QEMU.'));\n"
-    "    }\n"
-    "    if (tab === 'regs') {\n"
-    "      for (const [name, title] of [['regs','Регистры'],['values','Выражения'],['saved','Сохранено']]) {\n"
-    "        if (!h[name]) continue;\n"
-    "        const old = matched && matched[name], data = h[name];\n"
-    "        const rows = Object.entries(data).map(([k,v]) => [k, old && old[k], v]);\n"
-    "        table(body, [title, second ? 'Другой запуск' : 'До', 'Сейчас'], rows, k =>\n"
-    "          old && (name === 'regs' ? regValue(h, k) !== regValue(matched, k) : old[k] !== data[k]));\n"
-    "      }\n"
-    "    }\n"
-    "    if (tab === 'access') {\n"
-    "      const rows = [['Адрес инструкции',pc(h)], ['Адрес доступа',h.access_va], ['Размер доступа',h.access_size],\n"
-    "        ['Буфер',h.watch_va], ['Смещение',h.offset], ['Байт в диапазоне',h.size]];\n"
-    "      if (h.previous_hex) rows.push(['Было',h.previous_hex]);\n"
-    "      rows.push([h.access === 'write' ? 'Записано' : 'Прочитано',h.value_hex]);\n"
-    "      if (matched) rows.push(['Другой запуск',matched.value_hex]);\n"
-    "      table(body,['Поле','Значение'],rows);\n"
-    "    }\n"
-    "    if (tab === 'trace') {\n"
-    "      const tail = active.tails.get(keyOf(h));\n"
-    "      for (const [name, arr, reason] of [['Стек вызовов',h.callstack,h.callstack_stop],\n"
-    "        ['Блоки до',h.history],['Блоки после',tail && tail.history_after,tail && tail.reason]]) {\n"
-    "        if (arr) table(body,['#',name,'Адрес'],arr.map((x,i) => [i,pc(x),x.pc]));\n"
-    "        if (reason) body.append(el('p','dim',name + ' · ' + reason));\n"
-    "      }\n"
-    "      if (h.history_after_requested && !tail) body.append(el('p','warn','Нет продолжения трассы'));\n"
-    "      if (h.stack) body.append(el('pre','box pad',h.stack.va + '\\n' + (h.stack.hex || '').replace(/.{32}/g,'$&\\n')));\n"
-    "    }\n"
-    "    if (tab === 'json') {\n"
-    "      const raw = el('div','box pad'); raw.id = 'raw';\n"
-    "      for (const o of [h, !h.access && active.tails.get(keyOf(h)), second && matched])\n"
-    "        if (o) raw.append(el('pre','',JSON.stringify(o, null, 2)));\n"
-    "      body.append(raw);\n"
-    "    }\n"
-    "  }\n"
-    "  function table(body, head, rows, mod) {\n"
-    "    const box = el('div','box'), t = el('table'), tr = el('tr');\n",
-    "    for (const cell of head) tr.append(el('th','',cell));\n"
-    "    t.append(tr);\n"
-    "    for (const row of rows) {\n"
-    "      const line = el('tr',mod && mod(row[0]) ? 'mod' : '');\n"
-    "      for (const val of row) line.append(el('td','',val == null ? '—' : val));\n"
-    "      t.append(line);\n"
-    "    }\n"
-    "    box.append(t); body.append(box);\n"
-    "  }\n"
-    "  function graph(box, h, streamName) {\n"
-    "    const points = active.rows.filter(x => !x.access && x.anchor === h.anchor &&\n"
-    "      x.host_pid === h.host_pid && x.generation === h.generation &&\n"
-    "      Number.isFinite((dumpAt(x,streamName) || {}).entropy));\n"
-    "    if (!points.length) return;\n"
-    "    const pos = points.indexOf(h);\n"
-    "    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');\n"
-    "    function shape(name, values) {\n"
-    "      const o = document.createElementNS(svg.namespaceURI,name);\n",
-    "      for (const [k,v] of Object.entries(values)) o.setAttribute(k,v);\n"
-    "      svg.append(o);\n"
-    "    }\n"
-    "    const width = 300, height = 50;\n"
-    "    svg.setAttribute('class','graph'); svg.setAttribute('viewBox','0 0 300 50'); svg.setAttribute('preserveAspectRatio','none');\n"
-    "    svg.setAttribute('role','img'); svg.setAttribute('aria-label','Энтропия по срабатываниям');\n"
-    "    const values = points.map(x => dumpAt(x,streamName).entropy);\n"
-    "    let lo = 8, hi = 0;\n"
-    "    for (const v of values) { lo = Math.min(lo,v); hi = Math.max(hi,v); }\n"
-    "    const x = i => points.length === 1 ? width / 2 : 5 + i * (width - 10) / (points.length - 1);\n"
-    "    const y = i => hi === lo ? height / 2 : 44 - (values[i] - lo) / (hi - lo) * 38;\n"
-    "    for (const v of [6,25,44]) shape('line',{x1:0,x2:width,y1:v,y2:v});\n"
-    "    const poly = [];\n"
-    "    for (let i = 0; i < points.length; i += Math.ceil(points.length / 900)) poly.push(x(i) + ',' + y(i));\n"
-    "    poly.push(x(points.length-1) + ',' + y(points.length-1));\n"
-    "    shape('polyline',{points:poly.join(' ')});\n"
-    "    if (pos >= 0) shape('circle',{cx:x(pos),cy:y(pos),r:4});\n"
-    "    const hint = document.createElementNS(svg.namespaceURI,'title');\n"
-    "    svg.append(hint);\n"
-    "    const index = e => Math.min(points.length - 1,Math.max(0,Math.round(\n"
-    "      ((e.clientX - svg.getBoundingClientRect().left) * width / svg.clientWidth - 5) / (width - 10) * (points.length - 1))));\n"
-    "    svg.onmousemove = e => { const i = index(e); hint.textContent = label(points[i]) + '  ·  ' + values[i].toFixed(4) + ' бит/байт'; };\n"
-    "    svg.onclick = e => jump(points[index(e)]);\n"
-    "    box.append(svg);\n"
-    "  }\n"
-    "  async function memory(h, token) {\n"
-    "    const body = $('content'), dumps = dumpList(h);\n"
-    "    if (!dumpAt(h,stream)) stream = dumps[0][0];\n"
-    "    const d = dumpAt(h,stream);\n"
-    "    const run = active, ref = second || run;\n"
-    "    const previous = d.previous_hit || d.base_hit;\n"
-    "    const base = !second && previous && run.byHit.get(keyOf({...h,hit:previous}));\n"
-    "    const reference = base || matched, other = dumpAt(reference,stream);\n"
-    "    const tools = el('div','tools'), select = el('select');\n"
-    "    select.setAttribute('aria-label','Дамп'); select.id = 'stream';\n"
-    "    for (const [name] of dumps) select.add(new Option(name || 'Основной дамп',name));\n"
-    "    select.value = stream;\n"
-    "    select.onchange = () => { stream = select.value; draw(); };\n"
-    "    const attachments = el('label','button push','Выбрать дампы');\n"
-    "    const input = el('input','file'); input.type = 'file'; input.multiple = true; input.id = 'files';\n"
-    "    input.onchange = () => {\n"
-    "      for (const file of input.files) run.local.set(file.name,file);\n"
-    "      draw();\n"
-    "    };\n"
-    "    attachments.title = 'Добавить недостающие файлы для текущего запуска';\n"
-    "    attachments.append(input);\n"
-    "    const save = button('Скачать .bin',null,'primary'); save.id = 'save'; save.disabled = true;\n"
-    "    tools.append(select,attachments,save); body.append(tools);\n"
-    "    const path = el('div','path',d.dump_path || (d.dedup_of ? 'Копия ' + d.dedup_of : ''));\n"
-    "    path.id = 'summary'; body.append(path);\n"
-    "    if (d.dump_error) { body.append(el('div','box pad err',d.dump_error + '  ' + (d.write_error || ''))); return; }\n"
-    "    const metrics = el('div','box metrics');\n"
-    "    function metric(name,value) {\n"
-    "      const cell = el('div'); cell.append(el('div','label',name),el('strong','',value)); metrics.append(cell);\n"
-    "    }\n"
-    "    metric('Снимок',d.dedup_of ? 'Копия' : d.snapshot_kind === 'delta' ? 'Дельта' : 'Полный');\n"
-    "    metric('Байт',fmt(d.captured_len));\n"
-    "    if (d.modified_bytes != null) metric('Изменено',fmt(d.modified_bytes));\n",
-    "    if (d.read_len < d.req_len) metric('Не прочитано',fmt(d.req_len - d.read_len));\n"
-    "    if (Number.isFinite(d.entropy)) metric('Энтропия',d.entropy.toFixed(4));\n"
-    "    graph(metrics,h,stream); body.append(metrics);\n"
-    "    const message = el('div','','Собираю снимок…'); message.id = 'message'; body.append(message);\n"
-    "    let data, prev;\n"
-    "    try { data = await restore(run,d); } catch (e) { message.textContent = e.message; return; }\n"
-    "    if (token !== rendering) return;\n"
-    "    const {bytes,hole} = data;\n"
-    "    message.textContent = '';\n"
-    "    save.disabled = false;\n"
-    "    save.onclick = () => {\n"
-    "      const a = el('a');\n"
-    "      a.href = URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));\n"
-    "      a.download = ('anchor-' + h.anchor + '-' + h.hit + (stream ? '-' + stream : '') + '.bin').replace(/[^\\w.-]/g,'_');\n"
-    "      a.click(); setTimeout(() => URL.revokeObjectURL(a.href),30000);\n"
-    "    };\n"
-    "    if (other && !other.dump_error) {\n"
-    "      try {\n"
-    "        prev = other.sha256 && d.sha256 === other.sha256 && d.captured_len === other.captured_len ?\n"
-    "          {bytes,hole:unreadable(other)} : await restore(ref,other);\n"
-    "      } catch (e) { message.textContent = 'Для сравнения: ' + e.message; }\n"
-    "    }\n"
-    "    if (token !== rendering) return;\n"
-    "    const box = el('div','box'), bar = el('div','bar'), bottom = el('div','row foot');\n"
-    "    const changed = i => !!prev && (i >= prev.bytes.length || bytes[i] !== prev.bytes[i] || hole(i) !== prev.hole(i));\n"
-    "    const pageBytes = 256, offset = el('input'), where = el('span','mono dim');\n"
-    "    const prevPage = button('←',() => render(start - pageBytes),'small');\n"
-    "    const nextPage = button('→',() => render(start + pageBytes),'small');\n"
-    "    prevPage.setAttribute('aria-label','Предыдущие байты'); nextPage.setAttribute('aria-label','Следующие байты');\n"
-    "    const nextChange = button('К отличию',async () => {\n"
-    "      if (bytes === prev.bytes && availability(d) === availability(other)) {\n"
-    "        message.textContent = 'Байты и доступность страниц совпадают.';\n"
-    "        return;\n"
-    "      }\n"
-    "      const origin = cursor;\n"
-    "      nextChange.disabled = true;\n"
-    "      for (let n = 1; n <= bytes.length; n++) {\n"
-    "        if (n % 1048576 === 0) {\n"
-    "          await new Promise(resolve => setTimeout(resolve, 0));\n"
-    "          if (token !== rendering || cursor !== origin) { nextChange.disabled = false; return; }\n"
-    "        }\n"
-    "        const i = (cursor + n) % bytes.length;\n"
-    "        if (changed(i)) { nextChange.disabled = false; render(i, true); return; }\n"
-    "      }\n"
-    "      nextChange.disabled = false;\n"
-    "      message.textContent = bytes.length === prev.bytes.length ? 'Байты и доступность страниц совпадают.' :\n"
-    "        'Совпадает начало. Сравниваемый снимок длиннее на ' + fmt(prev.bytes.length - bytes.length) + ' Б.';\n"
-    "    },'small');\n"
-    "    nextChange.id = 'nextChange'; nextChange.disabled = !prev;\n"
-    "    offset.id = 'offset'; offset.setAttribute('aria-label','Смещение в hex');\n"
-    "    offset.onchange = () => {\n"
-    "      const s = offset.value.trim(), i = parseInt(s,16);\n"
-    "      if (!/^(0x)?[0-9a-f]+$/i.test(s) || i >= bytes.length) { offset.value = '0x' + start.toString(16); return; }\n"
-    "      render(i);\n"
-    "    };\n"
-    "    bar.append(el('strong','mono',d.dump_va),el('span','dim',prev ?\n"
-    "      (second ? 'Сравнение с другим запуском' : 'Сравнение с №' + reference.hit) : 'Содержимое'),\n"
-    "      el('span','push'),prevPage,offset,nextPage,nextChange);\n"
-    "    const scroll = el('div','hex-scroll'), grid = el('div','hexgrid');\n",
-    "    scroll.append(grid); box.append(bar,scroll,bottom); body.append(box);\n"
-    "    bottom.append(where);\n"
-    "    if (prev) bottom.append(el('span','warn','■ Изменено'));\n"
-    "    if (availability(d)) bottom.append(el('span','err','?\? Недоступно'));\n"
-    "    if (d.sha256) { const ok = el('span','push mint','✓ SHA-256'); ok.title = d.sha256; bottom.append(ok); }\n"
-    "    let start = 0, cursor = -1;\n"
-    "    function render(pos, focus = false) {\n"
-    "      start = Math.min(Math.floor((bytes.length - 1) / pageBytes),Math.max(0,Math.floor(pos / pageBytes))) * pageBytes;\n"
-    "      const end = Math.min(start + pageBytes,bytes.length);\n"
-    "      cursor = focus ? pos : start - 1;\n"
-    "      offset.value = '0x' + start.toString(16);\n"
-    "      where.textContent = fmt(start) + '–' + fmt(end - 1) + ' / ' + fmt(bytes.length) + ' Б';\n"
-    "      prevPage.disabled = !start; nextPage.disabled = end >= bytes.length;\n"
-    "      grid.replaceChildren();\n"
-    "      for (let i = start - 16; i < end; i += 16) {\n"
-    "        const header = i < start, line = el('div','hexrow');\n"
-    "        line.append(el('span','off',header ? 'OFFSET' : i.toString(16).padStart(8,'0')));\n"
-    "        let ascii = '';\n"
-    "        for (let j = 0; j < 16; j++) {\n"
-    "          const k = i + j, b = bytes[k], missing = !header && k < end && hole(k);\n"
-    "          const mod = !header && k < end && changed(k);\n"
-    "          const cell = el('span','byte' + (missing ? ' hole' : mod ? ' changed' : ''),\n"
-    "            header ? hex(j) : k >= end ? '' : missing ? '?\?' : hex(b));\n"
-    "          if (!header && k < end) {\n"
-    "            cell.title = '+0x' + k.toString(16) + (mod && k < prev.bytes.length ?\n"
-    "              '  ·  было ' + (prev.hole(k) ? '?\?' : hex(prev.bytes[k])) : '');\n"
-    "            if (focus && k === pos) { cell.style.outline = '1px solid var(--amber)'; cell.id = 'found'; }\n"
-    "            ascii += missing ? '?' : b >= 32 && b <= 126 ? String.fromCharCode(b) : '·';\n"
-    "          }\n"
-    "          line.append(cell);\n"
-    "        }\n"
-    "        line.append(el('span','ascii',header ? 'ASCII' : ascii)); grid.append(line);\n"
-    "      }\n"
-    "    }\n"
-    "    render(0);\n"
-    "    if (d.page_map) {\n"
-    "      const m = d.page_map, n = m.count, bits = atob(m.unreadable);\n"
-    "      const pages = el('details','box pad'), bad = [];\n"
-    "      for (let i = 0; i < n; i++) if (bits.charCodeAt(i >> 3) & (1 << (i & 7))) bad.push(i);\n"
-    "      pages.append(el('summary','','Страницы · недоступно ' + fmt(bad.length) + ' из ' + fmt(n)));\n"
-    "      const arr = [];\n"
-    "      for (let i = 0; i < bad.length; i++) {\n"
-    "        const from = bad[i];\n"
-    "        while (i + 1 < bad.length && bad[i+1] === bad[i] + 1) i++;\n"
-    "        arr.push(from === bad[i] ? String(from) : from + '–' + bad[i]);\n"
-    "      }\n"
-    "      pages.append(el('pre','',arr.length ? 'Номера с нуля · ' + arr.join(', ') : 'Все страницы прочитаны.'));\n"
-    "      body.append(pages);\n"
-    "    }\n"
-    "  }\n"
-    "  $('compareFile').onchange = async e => {\n"
-    "    const file = e.target.files[0]; if (!file) return;\n"
-    "    const id = ++importId;\n"
-    "    try {\n"
-    "      const run = parseRun(await file.text());\n"
-    "      if (id !== importId) return;\n"
-    "      importedName = file.name;\n"
-    "      active = mainRun; second = run; load(selected);\n"
-    "    } catch (error) { info(error.message); }\n"
-    "    e.target.value = '';\n"
-    "  };\n"
-    "  $('swap').onclick = () => { const target = matched; [active,second] = [second,active]; load(target); };\n"
-    "  $('removeCompare').onclick = () => { importId++; active = mainRun; second = null; load(selected); };\n"
-    "  $('back').onclick = () => { page--; list(); };\n"
-    "  $('forward').onclick = () => { page++; list(); };\n"
-    "  $('clear').onclick = () => clear();\n"
-    "  for (const id of ['query','module','thread','kind','algorithm','confidence']) $(id).oninput = () => filter(selected);\n"
-    "  window.addEventListener('keydown', e => {\n",
-    "    if (e.altKey || e.ctrlKey || e.metaKey || /INPUT|SELECT|BUTTON/.test(e.target.tagName)) return;\n"
-    "    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {\n"
-    "      e.preventDefault();\n"
-    "      const next = filtered[filtered.indexOf(selected) + (e.key === 'ArrowUp' ? -1 : 1)];\n"
-    "      if (next) jump(next);\n"
-    "    }\n"
-    "  });\n"
-    "  window.addEventListener('resize',resize);\n"
-    "  load();\n"
-    "});\n"
-    "</script>\n"
-};
-
 static bool write_report_header(int fd)
 {
+#if defined(ANCHOR_CHECK)
+    (void)fd;
+    return false; /* The offline checker never opens a report. */
+#elif defined(ANCHOR_VIEWER_FILE)
+    int in = open(ANCHOR_VIEWER_FILE, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (in < 0) return false;
+    bool ok = false;
+    struct stat st;
     size_t written = 0;
-    for (size_t i = 0; i < G_N_ELEMENTS(report_template); i++) {
-        const char *s = report_template[i];
-        if (!write_all(fd, (const uint8_t *)s, strlen(s), &written)) return false;
+    uint8_t bytes[16384];
+    if (fstat(in, &st) < 0) goto done;
+    if (!S_ISREG(st.st_mode) || !st.st_size) { errno = EINVAL; goto done; }
+    while (written < (size_t)st.st_size) {
+        size_t need = MIN(sizeof(bytes), (size_t)st.st_size - written);
+        ssize_t got = read(in, bytes, need);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { if (!got) errno = EIO; goto done; }
+        if (!write_all(fd, bytes, (size_t)got, &written)) goto done;
     }
-    return true;
+    ok = write_all(fd, (const uint8_t *)"\n", 1, &written);
+done:
+    {
+        int saved = errno;
+        close(in);
+        errno = saved;
+        return ok;
+    }
+#else
+    size_t written = 0;
+    /* CMake also supports C11 compilers without native #embed. */
+    static const unsigned char document[] = {
+#ifdef ANCHOR_VIEWER_GENERATED
+#include "anchor-viewer.inc"
+#elif defined(__has_embed)
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+#endif
+#embed "viewer/report.html"
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
+#else
+#error "Use CMake to build with a compiler that lacks #embed"
+#endif
+    };
+    return write_all(fd, document, sizeof(document), &written);
+#endif
 }

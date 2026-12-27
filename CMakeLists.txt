@@ -14,6 +14,24 @@ find_path(QEMU_PLUGIN_INCLUDE_DIR NAMES qemu-plugin.h
 
 add_library(anchor SHARED anchor.c)
 add_executable(anchor-check anchor.c)
+# An external viewer keeps its source out of the shared object. Only the
+# explicit report= path uses it, and emitted HTML is always self-contained.
+option(ANCHOR_EMBED_VIEWER "Embed the offline viewer in the plugin" ON)
+set(ANCHOR_VIEWER_FILE "${CMAKE_CURRENT_SOURCE_DIR}/viewer/report.html" CACHE FILEPATH
+    "Trusted HTML shell for self-contained reports")
+if(ANCHOR_EMBED_VIEWER)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ANCHOR_VIEWER_FILE}")
+    file(READ "${ANCHOR_VIEWER_FILE}" VIEWER_SOURCE)
+    string(REGEX REPLACE "\n[ \t]+" "\n" VIEWER_SOURCE "${VIEWER_SOURCE}")
+    string(HEX "${VIEWER_SOURCE}" VIEWER_HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," VIEWER_BYTES "${VIEWER_HEX}")
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/anchor-viewer.inc" CONTENT "@VIEWER_BYTES@" @ONLY)
+    target_compile_definitions(anchor PRIVATE ANCHOR_VIEWER_GENERATED)
+    target_include_directories(anchor PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+else()
+    target_compile_definitions(anchor PRIVATE ANCHOR_VIEWER_FILE="${ANCHOR_VIEWER_FILE}")
+    target_compile_definitions(anchor-check PRIVATE ANCHOR_VIEWER_FILE="${ANCHOR_VIEWER_FILE}")
+endif()
 # Link just the shared parser and its CLI. No emulator or QEMU symbols at run time.
 target_compile_definitions(anchor-check PRIVATE ANCHOR_CHECK)
 target_compile_options(anchor-check PRIVATE -ffunction-sections -fdata-sections)
@@ -77,7 +95,7 @@ if(BUILD_TESTING)
     target_compile_options(anchor-matcher PRIVATE -Wall -Wextra -Wformat=2 -Wshadow)
     add_test(NAME anchor-config-matcher COMMAND anchor-matcher)
     add_test(NAME anchor-config COMMAND anchor-check "${CMAKE_CURRENT_SOURCE_DIR}/examples/windows.ini")
-    foreach(example changes flow crypto)
+    foreach(example changes flow crypto map)
         add_test(NAME anchor-config-${example} COMMAND anchor-check "${CMAKE_CURRENT_SOURCE_DIR}/examples/${example}.ini")
     endforeach()
     find_package(Python3 3.9 COMPONENTS Interpreter)
@@ -86,6 +104,8 @@ if(BUILD_TESTING)
     find_program(QEMU_SYSTEM64 qemu-system-x86_64)
     find_program(QEMU_SYSTEM32 qemu-system-i386)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME anchor-config-offline COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline.py")
         set(CHECK "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/check.py"
                   "$<TARGET_FILE:anchor>")
         if(QEMU_USER64 AND QEMU_USER32)
