@@ -229,7 +229,18 @@ system учитывается CR3 без PCID и флага no-flush. При и�
 и `crypto_path_undecoded` (не удалось разобрать путь). Текущий и пиковый
 объем фрагментов указаны в `crypto_path_used` и `crypto_path_peak` в байтах.
 `crypto_path_cache_peak` показывает пик динамических выделений под кеш
-путей на одном vCPU. Общий RSS QEMU включает и другие расходы.
+путей на одном vCPU. Сюда не входят служебные поля и текущий путь,
+которые вместе занимают около 3,6 КиБ на vCPU в проверенной сборке x86-64.
+Общий RSS QEMU включает и другие расходы.
+
+На каждый vCPU приходится до 512 записей кеша. Сначала плагин ищет
+путь по последнему блоку. Если в эту точку ведет много разных путей и
+первая группа заполнена, начало пути определяет вторую группу для поиска.
+В обоих случаях перед повторным использованием результата сравнивается
+весь список блоков. Совпадение индекса не считается доказательством.
+Место под список находок выделяется только при первом совпадении в записи.
+Вытеснение из кеша приводит к повторному разбору при следующем проходе.
+[Сравнение двух сборок на обычных программах](qemu-validation.md#повторяющиеся-пути).
 
 Бюджет `report_bytes` относится к снимкам. Число событий поиска ограничено
 независимо через `crypto_limit`.
@@ -388,6 +399,7 @@ python3 tests/crypto_bench.py "$p" --cpu Haswell,-hle,-rtm --sizes 256 8192
 python3 tests/crypto_bench.py "$p" --cpu max,-aes,-sha-ni --sizes 96 3072
 python3 tests/crypto_bench.py "$p" --compact --sizes 64 4096
 python3 tests/crypto_tools.py "$p"
+python3 tests/crypto_tools.py "$p" --cross-tb --check
 taskset --cpu-list 2,4 python3 tests/crypto_bench.py "$p" --system -n 15
 taskset --cpu-list 2,4 python3 tests/crypto_bench.py "$p" --bench-only -n 11
 taskset --cpu-list 2,4 python3 tests/crypto_bench.py "$p" --bench-only -n 9 --loops 256 \

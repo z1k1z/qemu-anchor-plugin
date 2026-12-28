@@ -7,7 +7,7 @@
 enum { PATH_WINDOW_MAX = 256, PATH_BLOCKS = PATH_WINDOW_MAX, PATH_CACHE_SETS = 128,
        PATH_CACHE_WAYS = 4, PATH_CACHE_MATCHES = 8 };
 G_STATIC_ASSERT(PATH_BLOCKS <= UINT8_MAX + 1);
-G_STATIC_ASSERT(PATH_CACHE_SETS <= UINT8_MAX + 1);
+G_STATIC_ASSERT(PATH_CACHE_SETS > 1 && PATH_CACHE_SETS <= UINT8_MAX + 1);
 
 typedef struct { unsigned rotations, lefts, rights, masks; } PathProbes;
 
@@ -32,11 +32,16 @@ struct PathFragment {
 };
 
 typedef struct {
-    unsigned length, capacity, matches;
-    uint64_t stamp;
-    const PathFragment **blocks;
     CryptoSite *sites[PATH_CACHE_MATCHES];
     uint8_t first[PATH_CACHE_MATCHES];
+} PathFindings;
+
+typedef struct {
+    uint16_t length, capacity;
+    unsigned matches;
+    uint64_t stamp;
+    const PathFragment **blocks;
+    PathFindings *findings; /* Allocate only when a path actually matches. */
 } PathCache;
 
 typedef struct {
@@ -44,6 +49,7 @@ typedef struct {
     unsigned length, count;
     PathProbes probes;
     const PathFragment *blocks[PATH_BLOCKS];
+    uint16_t tick, recent[256];
     uint64_t stamp, allocated;
     PathCache *cache[PATH_CACHE_SETS];
 } CryptoTrail;
@@ -75,7 +81,10 @@ static void path_release_vcpu(unsigned vcpu)
     CryptoTrail *trail = qemu_plugin_scoreboard_find(path_slots, vcpu);
     for (unsigned i = 0; i < PATH_CACHE_SETS; i++) {
         if (!trail->cache[i]) continue;
-        for (unsigned way = 0; way < PATH_CACHE_WAYS; way++) g_free(trail->cache[i][way].blocks);
+        for (unsigned way = 0; way < PATH_CACHE_WAYS; way++) {
+            g_free(trail->cache[i][way].blocks);
+            g_free(trail->cache[i][way].findings);
+        }
         g_free(trail->cache[i]);
     }
     memset(trail, 0, sizeof(*trail));
@@ -123,6 +132,7 @@ typedef struct {
     const uint8_t *origin;
     const PathFragment **fragments;
     PathCache *entry;
+    CryptoTrail *trail;
     RegisterCache *regs;
     CryptoRules *rules;
 } PathScan;
@@ -153,44 +163,68 @@ static void path_emit(const CryptoMatch *match, void *data)
     if (!site) return;
     PathCache *entry = scan->entry;
     if (entry->matches < PATH_CACHE_MATCHES) {
-        entry->first[entry->matches] = (uint8_t)first;
-        entry->sites[entry->matches++] = site;
+        if (!entry->findings) {
+            entry->findings = g_new(PathFindings, 1);
+            path_cache_grew(scan->trail, sizeof(PathFindings));
+        }
+        entry->findings->first[entry->matches] = (uint8_t)first;
+        entry->findings->sites[entry->matches++] = site;
     } else
         entry->length = 0; /* re-evaluate dense paths instead of dropping findings */
     PathWitness path = { scan->fragments, first, last };
     crypto_record(scan->vcpu, site, NULL, scan->regs, &path);
 }
 
-/* No hash-only matches. Fragment identities include the translated bytes,
- * and are never reused without first clearing every vCPU's path cache. */
-static void path_scan(CryptoTrail *trail, unsigned vcpu, RegisterCache *regs)
+/* A set fills left to right. Its first unused slot is a guaranteed miss
+ * and has priority over eviction from either set. Fragment identities
+ * include translated bytes and survive until every vCPU cache is cleared. */
+static inline PathCache *path_probe(CryptoTrail *trail, unsigned set, PathCache **victim)
 {
-    unsigned n = trail->length;
-    const PathFragment **blocks = trail->blocks;
-    /* Consecutive translations occupy consecutive sets. A few variants
-     * per terminal fragment avoid thrashing on unrolled and split loops.
-     * Always verify the entire path, including the translated identities. */
-    unsigned set = blocks[n-1]->bucket;
     PathCache *ways = trail->cache[set];
     if (G_UNLIKELY(!ways)) {
         trail->cache[set] = ways = g_new0(PathCache, PATH_CACHE_WAYS);
         path_cache_grew(trail, PATH_CACHE_WAYS * sizeof(PathCache));
     }
-    PathCache *entry = ways;
-    uint64_t stamp = ++trail->stamp;
+    unsigned n = trail->length;
+    const PathFragment **blocks = trail->blocks;
     for (unsigned way = 0; way < PATH_CACHE_WAYS; way++) {
         PathCache *item = &ways[way];
-        if (item->length == n && item->blocks[n-1] == blocks[n-1] &&
-            !memcmp(item->blocks, blocks, n * sizeof(*blocks))) {
-            if (profiler_enabled) STAT_ADD(path_cached, 1);
-            item->stamp = stamp;
-            for (unsigned i = 0; i < item->matches; i++) {
-                PathWitness path = { blocks, item->first[i], n-1 };
-                crypto_record(vcpu, item->sites[i], NULL, regs, &path);
-            }
-            return;
+        if (!item->stamp) {
+            *victim = item;
+            break;
         }
-        if (item->stamp < entry->stamp) entry = item;
+        if (item->length == n && item->blocks[n-1] == blocks[n-1] &&
+            !memcmp(item->blocks, blocks, n * sizeof(*blocks))) return item;
+        if (!*victim || item->stamp < (*victim)->stamp) *victim = item;
+    }
+    return NULL;
+}
+
+static void path_scan(CryptoTrail *trail, unsigned vcpu, RegisterCache *regs)
+{
+    unsigned n = trail->length;
+    const PathFragment **blocks = trail->blocks;
+    /* Consecutive translations spread single-step loops across sets.
+     * When many paths converge, use the prefix to choose a second set
+     * only after the terminal set fills. Both probes verify every block. */
+    unsigned set = blocks[n-1]->bucket;
+    PathCache *entry = NULL;
+    PathCache *hit = path_probe(trail, set, &entry);
+    if (!hit && entry->stamp) {
+        unsigned prefix = n;
+        for (unsigned i = 0; i < n-1; i++) prefix = (prefix * 33) ^ blocks[i]->bucket;
+        set = (set + 1 + prefix % (PATH_CACHE_SETS-1)) % PATH_CACHE_SETS;
+        hit = path_probe(trail, set, &entry);
+    }
+    uint64_t stamp = ++trail->stamp;
+    if (hit) {
+        if (profiler_enabled) STAT_ADD(path_cached, 1);
+        hit->stamp = stamp;
+        for (unsigned i = 0; i < hit->matches; i++) {
+            PathWitness path = { blocks, hit->findings->first[i], n-1 };
+            crypto_record(vcpu, hit->findings->sites[i], NULL, regs, &path);
+        }
+        return;
     }
     entry->stamp = stamp;
     PROFILE_SCOPE(PROF_SCAN);
@@ -198,7 +232,7 @@ static void path_scan(CryptoTrail *trail, unsigned vcpu, RegisterCache *regs)
     /* A long single-step trace should not force every vCPU to reserve
      * full-length paths. Grow only the cache lines we actually use. */
     if (G_UNLIKELY(entry->capacity < n)) {
-        unsigned capacity = MIN(PATH_BLOCKS, MAX(n, MAX(4u, 2*entry->capacity)));
+        unsigned capacity = MIN(PATH_BLOCKS, MAX(n, MAX(4u, 2u*entry->capacity)));
         path_cache_grew(trail, (capacity-entry->capacity) * sizeof(*entry->blocks));
         entry->capacity = capacity;
         entry->blocks = g_renew(const PathFragment *, entry->blocks, entry->capacity);
@@ -258,8 +292,24 @@ static void path_scan(CryptoTrail *trail, unsigned vcpu, RegisterCache *regs)
     }
     CryptoRules rules;
     rules.used = 0;
-    PathScan scan = { vcpu, n, ops, origin, blocks, entry, regs, crypto_compact ? &rules : NULL };
+    PathScan scan = { vcpu, n, ops, origin, blocks, entry, trail, regs, crypto_compact ? &rules : NULL };
     crypto_software(ops, used, CRYPTO_STRONG, crypto_track_frame(ops, used), path_emit, &scan);
+}
+
+/* Only the most recent visit to a bucket can bound a repeated PC. If
+ * that visit is still in the trail, check actual PCs from there back.
+ * The 16-bit clock wraps far beyond a full trail. Stale or colliding tags
+ * can cause an extra search, but cannot hide a PC in the active window. */
+static inline unsigned path_loop_prefix(CryptoTrail *trail, uint64_t pc)
+{
+    unsigned slot = (pc ^ (pc >> 8)) % G_N_ELEMENTS(trail->recent);
+    uint16_t distance = (uint16_t)(++trail->tick - trail->recent[slot]);
+    trail->recent[slot] = trail->tick;
+    if (!distance || distance > trail->length) return 0;
+    const PathFragment **blocks = trail->blocks;
+    for (unsigned i = trail->length + 1 - distance; i; i--)
+        if (blocks[i-1]->pc == pc) return i;
+    return 0;
 }
 
 static void path_exec(unsigned vcpu, void *data)
@@ -289,21 +339,20 @@ static void path_exec(unsigned vcpu, void *data)
     }
     /* A loop iteration is not a second copy of the same evidence. Retain
      * only the acyclic suffix, bounded by both instruction and TB limits. */
-    unsigned drop = 0;
-    for (unsigned i = trail->length; i; i--)
-        if (trail->blocks[i-1]->pc == block->pc) { drop = i; break; }
+    unsigned drop = path_loop_prefix(trail, block->pc);
+    const PathFragment **blocks = trail->blocks;
     unsigned discard = 0;
     while (discard < trail->length && (discard < drop || trail->length-discard >= PATH_BLOCKS ||
-           trail->count - trail->blocks[discard]->count >= crypto_window-1)) {
-        const PathFragment *old = trail->blocks[discard++];
+           trail->count - blocks[discard]->count >= crypto_window-1)) {
+        const PathFragment *old = blocks[discard++];
         trail->count -= old->count;
         path_update(&trail->probes, &old->probes, -1);
     }
     if (discard) {
         trail->length -= discard;
-        memmove(trail->blocks, trail->blocks+discard, trail->length * sizeof(*trail->blocks));
+        memmove(blocks, blocks+discard, trail->length * sizeof(*blocks));
     }
-    trail->blocks[trail->length++] = block;
+    blocks[trail->length++] = block;
     trail->count += block->count;
     path_update(&trail->probes, &block->probes, 1);
     trail->connected = !block->stop;

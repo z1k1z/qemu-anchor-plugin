@@ -94,7 +94,7 @@ def assemble(name, bits, rom=False, define=None):
     defs = ["--defsym", "LONG_MODE=1"] if bits == 64 and rom else []
     if define:
         defs += ["--defsym", define + "=1"]
-    if bits == 64 and name in ("frames", "watch", "crypto", "map", "path"):
+    if bits == 64 and name in ("frames", "watch", "crypto", "map", "path", "fanin"):
         defs += ["--defsym", "WIDE=1"]
     run("as", f"--{bits}", *defs, "-o", f"{name}.o", FIXTURES / f"{name}.s")
     fmt = "elf_x86_64" if bits == 64 else "elf_i386"
@@ -1109,6 +1109,20 @@ def path_tests(checker):
         for variant in ("INDIRECT", "SUBROUTINE", "CLOBBER"):
             assemble("path", bits, define=variant)
             assert not collect("path", on)[0], variant
+        assemble("fanin", bits)
+        paths, stats = collect("fanin", on)
+        common = symbol("fanin", "common")
+        expected = [[symbol("fanin", f"prefix{i}"), common] for i in range(0, 16, 2)]
+        assert [h["crypto"]["tb_path"] for h in paths] == expected, paths
+        last = symbol("fanin", "test_last")
+        assert all(h["rip"] == last and h["crypto"]["rule_id"] == "CHACHA.QR32" for h in paths)
+        assert stats["crypto_path_scans"] == 16 and stats["crypto_path_cached"] == 16 * 4095, stats
+        first = int(assemble("fanin", bits, define="COLLISION"), 16)
+        other = int(symbol("fanin", "other"), 16)
+        assert first != other and (first ^ (first >> 8)) % 256 == (other ^ (other >> 8)) % 256
+        paths, stats = collect("fanin", on)
+        assert not paths and stats["crypto_path_scans"] == 2, stats
+        assert stats["crypto_path_cached"] == 2 * 32771 - 3, stats
         assemble("crypto", bits)
         wanted = [(symbol("crypto", name), rule) for name, rule in [
             ("chacha_end", "CHACHA.QR32"), ("blake_end", "BLAKE.G32"), ("salsa_end", "SALSA.QR32"),
