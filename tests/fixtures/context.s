@@ -234,6 +234,51 @@ long_mode:
 .endif
 
 user:
+    .ifdef MAP_HOT
+    # Two PCs in host.exe for a full-system throughput benchmark.
+    # dec ecx / jnz -4 / ret, identical encoding in both modes.
+    movl $0xfc75c9ff, 0x51000
+    movb $0xc3, 0x51004
+    mov $2000000,%ecx
+    mov $0x51000,%eax
+    .ifdef LONG_MODE
+    call *%rax
+    .else
+    call *%eax
+    .endif
+    jmp done
+    .endif
+    .ifdef MAP_AMBIGUOUS
+    .set MAP_EARLY,1
+    .endif
+    .ifdef MAP_OTHER_PID
+    .set MAP_EARLY,1
+    .endif
+    .ifdef MAP_EARLY
+    # Visit a PE before the loader links it, then a different PC in that
+    # image. Conflicting process or image identity forbids a late label.
+    .macro map_visit address
+    movb $0xc3, \address
+    mov $\address, %eax
+    .ifdef LONG_MODE
+    call *%rax
+    .else
+    call *%eax
+    .endif
+    .endm
+    map_visit 0x31010
+    .ifdef MAP_OTHER_PID
+    movl $1235, 0x20000+id_off
+    .endif
+    movl $0x23100, 0x23000
+    movl $0x23100, head+width
+    map_visit 0x31020
+    .ifdef MAP_AMBIGUOUS
+    movl $0x00650072, 0x24100
+    map_visit 0x31030
+    .endif
+    jmp done
+    .endif
     mov $0x29000, %edx
     mov $0x51000, %eax
     .ifdef CRYPTO_RENAME

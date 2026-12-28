@@ -65,7 +65,7 @@ def family(row):
     return next((v for k, v in PREFIXES.items() if rule.startswith(k)), rule)
 
 
-def timed(cmd, expected=0):
+def time_guest(cmd, expected):
     with open("guest.out", "wb") as out:
         start = time.perf_counter_ns()
         with sp.Popen(cmd, stdout=out) as proc:
@@ -74,11 +74,16 @@ def timed(cmd, expected=0):
         elapsed = (time.perf_counter_ns() - start) / 1e6
     if proc.returncode != expected:
         raise RuntimeError(f"{shlex.join(cmd)} exited with {proc.returncode}")
+    return elapsed, 1000 * (usage.ru_utime + usage.ru_stime), usage.ru_maxrss / 1024
+
+
+def timed(cmd, expected=0, runner=None):
+    cost = runner.apply(time_guest, (cmd, expected)) if runner else time_guest(cmd, expected)
     with open("events.jsonl") as stream:
         rows = [json.loads(line) for line in stream]
-    if rows[-1]["event"] != "plugin_exit" or rows[-1].get("crypto_limit_reached") or rows[-1].get("crypto_site_overflow"):
+    if rows[-1]["event"] != "plugin_exit" or any(rows[-1].get(field) for field in
+            ("crypto_limit_reached", "crypto_site_overflow", "crypto_path_overflow")):
         raise RuntimeError(f"Truncated test: {shlex.join(cmd)}")
-    cost = elapsed, 1000 * (usage.ru_utime + usage.ru_stime), usage.ru_maxrss / 1024
     return cost, rows
 
 
@@ -93,19 +98,27 @@ def measure(plugin, cpu, name, size, repetitions, enabled):
     matches = [r for r in rows if r["event"] == "crypto_match"]
     assert bool(rows[0].get("crypto")) == bool(enabled)
     assert len(matches) == rows[-1].get("crypto_matches", 0)
-    return cost, Path("guest.out").read_bytes(), {family(row) for row in matches}
+    # Retain the original, pessimistic ISA-level metric. A separately
+    # tagged instruction-only event is still an observed exact opcode.
+    return cost, Path("guest.out").read_bytes(), matches
 
 
 def check_accuracy(plugin, cpu, sizes, compact):
     tp = fp = fn = controls = clean = 0
+    candidate_tp = candidate_fp = candidate_fn = 0
     print(f"CPU model {cpu}. Bytes per call: {sizes}. Compact: {compact}.")
     for expected, cases in CASES.items():
         correct = total = 0
         for name in cases.split():
             for n in sizes:
-                _, output, found = measure(plugin, cpu, name, n, 1, "compact" if compact else True)
+                _, output, matches = measure(plugin, cpu, name, n, 1, "compact" if compact else True)
+                found = {family(r) for r in matches}
+                candidates = {family(r) for r in matches if not r["crypto"].get("instruction_only")}
                 assert output == sp.check_output(["./guest", name, str(n), "1"], timeout=15), name
                 wanted = set() if expected == "control" else set(expected.split("+"))
+                candidate_tp += len(wanted & candidates)
+                candidate_fp += len(candidates - wanted)
+                candidate_fn += len(wanted - candidates)
                 tp += len(wanted & found)
                 fp += len(found - wanted)
                 fn += len(wanted - found)
@@ -122,11 +135,16 @@ def check_accuracy(plugin, cpu, sizes, compact):
     f1 = 2 * tp / max(1, 2 * tp + fp + fn)
     print(f"TP={tp} FP={fp} FN={fn}  Clean controls {clean}/{controls}")
     print(f"Precision {precision:.2%}  Recall {recall:.2%}  F1 {f1:.2%}", flush=True)
-    return f1, clean == controls
+    family_f1 = 2*candidate_tp / max(1, 2*candidate_tp+candidate_fp+candidate_fn)
+    print(f"Family candidates (excluding standalone operations): TP={candidate_tp} "
+          f"FP={candidate_fp} FN={candidate_fn} F1={family_f1:.2%}", flush=True)
+    return min(f1, family_f1), clean == controls
 
 
-def check_cost(plugin, cpu, repeats, reference, guest_loops, cases, spills):
+def check_cost(plugin, cpu, repeats, reference, guest_loops, cases, spills, paths):
     builds = [(plugin, False, "off"), (plugin, True, "on"), (plugin, "compact", "compact")]
+    if paths:
+        builds.append((plugin + ",crypto_cross_tb=1", True, "cross-tb"))
     if not spills:
         builds.append((plugin + ",crypto_spills=1", True, "spills"))
     if reference:
@@ -150,12 +168,14 @@ def check_cost(plugin, cpu, repeats, reference, guest_loops, cases, spills):
             print(f"{name:20s} {mode:9s} {wall:9.2f} {process:9.2f} {rss:9.1f}", flush=True)
 
 
-def system_cost(plugin, repeats):
+def system_cost(plugin, repeats, paths):
     modes = [("off", "", 0), ("on", ",crypto=1", 8),
              ("compact", ",crypto=1,crypto_compact=1", 1),
              ("exact", ",crypto=1,crypto_min=exact", 0),
              ("excluded", ",crypto=1,crypto_module=other.dll", 0),
              ("ttl-1ms", ",crypto=1,crypto_module=other.dll,crypto_filter_ttl=0.001", 0)]
+    if paths:
+        modes.append(("cross-tb", ",crypto=1,crypto_cross_tb=1", 8))
     print(f"Medians of {repeats} runs with one warm-up. 125000 visits to a TB with 8 motifs.")
     for bits, target in [(32, "system-i386"), (64, "system-x86_64")]:
         print(run("qemu-" + target, "--version").splitlines()[0])
@@ -188,6 +208,7 @@ def main():
     parser.add_argument("--system", action="store_true", help="time 32- and 64-bit system guests only")
     parser.add_argument("--openssl-major", choices=["3", "4"], help="select an installed libcrypto ABI for the guest")
     parser.add_argument("--compact", action="store_true", help="test accuracy in compact mode")
+    parser.add_argument("--cross-tb", action="store_true", help="include executed cross-block instruction paths")
     parser.add_argument("--spills", action="store_true", help="include fixed stack offsets in the instruction analysis")
     parser.add_argument("--min-f1", type=float, help="fail if family F1 falls below this value or controls fire")
     parser.add_argument("--cases", nargs="+", default=PERF_CASES, help="timed cases only",
@@ -209,15 +230,16 @@ def main():
         try:
             os.chdir(work)
             if args.system:
-                system_cost(plugin, args.n or 7)
+                system_cost(plugin, args.n or 7, args.cross_tb)
                 return
             build_guest(args.openssl_major)
             if not args.bench_only:
-                f1, clean = check_accuracy(plugin, args.cpu, args.sizes, args.compact)
+                settings = plugin + (",crypto_cross_tb=1" if args.cross_tb else "")
+                f1, clean = check_accuracy(settings, args.cpu, args.sizes, args.compact)
                 if args.min_f1 is not None and (f1 < args.min_f1 or not clean):
                     raise SystemExit("Accuracy threshold failed or a negative control was labelled")
             if args.n:
-                check_cost(plugin, args.cpu, args.n, ref, args.loops, args.cases, args.spills)
+                check_cost(plugin, args.cpu, args.n, ref, args.loops, args.cases, args.spills, args.cross_tb)
         finally:
             os.chdir(original)
 

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { runInThisContext } from 'node:vm';
 
 const size = Number(process.argv[2] || 65536);
-assert.ok(Number.isInteger(size) && size >= 8 && size <= 65536);
+assert.ok(Number.isInteger(size) && size >= 8 && size <= 1048576);
 assert.ok(global.gc, 'Use node --expose-gc');
 
 // Load only the trusted source in this checkout, never an imported trace.
@@ -27,7 +27,8 @@ function sample(pid) {
 }
 function heap(label) {
   global.gc();
-  console.log(label, (process.memoryUsage().heapUsed/2**20).toFixed(1), 'MiB JS heap');
+  const {heapUsed,arrayBuffers} = process.memoryUsage();
+  console.log(label, ((heapUsed+arrayBuffers)/2**20).toFixed(1), 'MiB JS heap + buffers');
 }
 const runs = [sample(1),sample(3)];
 console.log('Two runs, each with',size,'blocks and',4*size,'directed transitions');
@@ -45,7 +46,8 @@ console.time('Build graph');
 const graph = executionGraph(runs[0]);
 console.timeEnd('Build graph');
 assert.equal(graph.nodes.length,size);
-assert.equal(graph.edges.length,4*size);
+assert.equal(graph.edgeCount,4*size);
+assert.equal(graph.neighbors(graph.nodes[0]).outgoing.length,4);
 heap('Inputs and graph');
 assert.equal(runs.length,2);
 assert.equal(graph.nodes[0].pc,'0x401000');

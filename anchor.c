@@ -39,7 +39,7 @@
 #include "crypto_match.h"
 
 enum {
-    MAX_ANCHORS         = 32,
+    MAX_ANCHORS         = 64,
     MAX_SIG_LEN         = 128,
     MAX_EXPR_DEPTH      = 64,
     MAX_PEB_MODULES     = 1024,
@@ -60,7 +60,7 @@ enum {
     MAX_PENDING_FRAMES  = 16384,
     PEB_CACHE_SLOTS     = 8,
     MAX_WRITE_RETRIES   = 10,
-    MAX_PE_IMAGE_SIZE   = (512 << 20),
+    DEFAULT_DUMP_LIMIT  = (512 << 20),
     MAX_RECORDED_HOLES  = 16,
     MAX_MODIFIED_RANGES = 64,
     MAX_WRITER_QUEUE    = 8,
@@ -323,8 +323,11 @@ typedef struct {
     GPtrArray *modules;
 } GuestContext;
 
+typedef uint64_t AnchorMask;
+static inline AnchorMask anchor_bit(unsigned id) { return UINT64_C(1) << id; }
+
 typedef struct {
-    uint32_t matches, verify;
+    AnchorMask matches, verify;
     uint64_t insn_vaddr;
     uint64_t tb_vaddr;
     uint8_t bytes[16];
@@ -361,19 +364,27 @@ typedef struct {
 
 static AnchorConfig anchors[MAX_ANCHORS];
 static int num_anchors = 0;
-static uint32_t active_anchors;
-static uint32_t signature_anchors, configured_anchors;
-static uint32_t linked_targets;
-static uint32_t armed_watches;
-static uint32_t watch_by_page[64];
+static AnchorMask active_anchors;
+static AnchorMask signature_anchors, configured_anchors;
+static AnchorMask linked_targets;
+static AnchorMask armed_watches;
+static AnchorMask watch_by_page[64];
 static uint64_t watched_min, watched_max;
 static GMutex watch_index_mutex;
 static unsigned watch_types;
 static GMutex flow_mutex;
-static uint32_t by_first_byte[256], by_second_byte[256];
-static uint32_t by_address[256];
+static AnchorMask by_first_byte[256], by_second_byte[256];
+static AnchorMask by_address[256];
 static bool system_emulation;
-static bool crypto_enabled, crypto_compact, crypto_spills;
+static bool crypto_enabled, crypto_compact, crypto_spills, crypto_cross_tb;
+static bool crypto_auto_spills = true;
+static uint64_t crypto_from, crypto_to = UINT64_MAX, crypto_site_limit;
+static uint64_t crypto_window = 96, crypto_path_budget = 32U << 20;
+static struct qemu_plugin_scoreboard *path_slots;
+static void path_release_vcpu(unsigned vcpu);
+static void path_reset_vcpu(unsigned vcpu);
+static void path_reset_child(void);
+static uint64_t path_matches;
 static gint64 crypto_filter_ttl;
 static CryptoLevel crypto_minimum = CRYPTO_PARTIAL;
 static char *crypto_module, *crypto_process;
@@ -399,7 +410,7 @@ static void crypto_drain(unsigned vcpu, void *unused);
 static void crypto_drain_all(void);
 static uint64_t guest_max_addr = UINT64_MAX;
 
-_Static_assert(MAX_ANCHORS <= 32, "anchor masks require at most 32 entries");
+_Static_assert(MAX_ANCHORS <= sizeof(AnchorMask) * 8, "anchor mask is too narrow");
 
 static PebWalkConfig peb_cfg = {
     .enabled      = true,
@@ -445,7 +456,7 @@ static bool opt_async_write = true;
 static int zstd_level = 3;
 #endif
 static uint64_t queue_bytes_limit = DEFAULT_QUEUE_BYTES;
-static uint64_t history_limit = MAX_PE_IMAGE_SIZE;
+static uint64_t history_limit = DEFAULT_DUMP_LIMIT, dump_limit = DEFAULT_DUMP_LIMIT;
 static uint64_t write_retries = 1;
 static uint64_t retry_ms = 20;
 static char *control_path;
@@ -647,15 +658,15 @@ static bool write_parts(int fd, struct iovec *parts, int count)
 
 static void report_line(const char *json);
 
-static void log_json_line(const char *json_str)
+static void log_json_records(const char *json_str, const char *html_json)
 {
     PROFILE_SCOPE(PROF_LOG);
     static bool reported_error;
     g_mutex_lock(&log_mutex);
-    if (report_fd >= 0) report_line(json_str);
+    if (report_fd >= 0) report_line(html_json);
     if (log_fd >= 0) {
-        /* One write per line in the usual case, including across a user-mode
-         * fork where the processes share an open file description. */
+        /* One write per record or map batch in the usual case, including
+         * across a user-mode fork sharing the open file description. */
         struct iovec parts[] = { { (void *)json_str, strlen(json_str) }, { (void *)"\n", 1 } };
         if (!write_parts(log_fd, parts, G_N_ELEMENTS(parts)) && !reported_error) {
             fprintf(stderr, "[anchor] Cannot write log %s: %s\n", log_path, strerror(errno));
@@ -666,6 +677,11 @@ static void log_json_line(const char *json_str)
         qemu_plugin_outs("\n");
     }
     g_mutex_unlock(&log_mutex);
+}
+
+static void log_json_line(const char *json_str)
+{
+    log_json_records(json_str, json_str);
 }
 
 static void json_string_start(GString *json, const char *key)
@@ -1321,6 +1337,19 @@ static GByteArray *get_scratch_buffer(void)
     return buf;
 }
 
+static inline bool read_raw_reg(const RegEntry *entry, GByteArray *buf, uint64_t *result)
+{
+    if (!qemu_plugin_read_register(entry->handle, buf) || !buf->len || buf->len > 8) return false;
+    /* Most reads in long-running traces are full-width CR3 or GPR values.
+     * Keep those copies constant-size and safe at unaligned addresses. */
+    uint64_t raw = 0;
+    if (buf->len == 8) memcpy(&raw, buf->data, 8);
+    else if (buf->len == 4) memcpy(&raw, buf->data, 4);
+    else memcpy(&raw, buf->data, buf->len);
+    *result = GUINT64_FROM_LE(raw);
+    return true;
+}
+
 static bool read_reg(const RegEntry *entry, RegisterCache *cache, uint64_t *result)
 {
     if (!entry) return false;
@@ -1330,11 +1359,7 @@ static bool read_reg(const RegEntry *entry, RegisterCache *cache, uint64_t *resu
     if (bit && (cache->valid & bit)) {
         value = cache->raw[entry->slot];
     } else {
-        GByteArray *buf = get_scratch_buffer();
-        if (!qemu_plugin_read_register(entry->handle, buf) || !buf->len || buf->len > 8)
-            return false;
-        memcpy(&value, buf->data, buf->len);
-        value = GUINT64_FROM_LE(value);
+        if (!read_raw_reg(entry, get_scratch_buffer(), &value)) return false;
         if (bit) {
             cache->raw[entry->slot] = value;
             cache->valid |= bit;
@@ -2211,7 +2236,7 @@ typedef struct {
     unsigned vcpu, pos;
     uint64_t seq, cr3;
     uint64_t floor[MAX_ANCHORS];
-    uint32_t pending;
+    AnchorMask pending;
     GQueue requests[MAX_ANCHORS];
     uint64_t pcs[];
 } TraceRing;
@@ -2222,7 +2247,7 @@ typedef struct {
 } TraceSlot;
 
 static unsigned trace_size;
-static uint32_t history_anchors;
+static AnchorMask history_anchors;
 static bool trace_always;
 static struct qemu_plugin_scoreboard *trace_slots;
 static GPtrArray *trace_rings;
@@ -2262,9 +2287,9 @@ static void free_trace_request(gpointer data)
 
 static void emit_tails(TraceRing *ring, const char *stop)
 {
-    uint32_t mask = ring->pending;
+    AnchorMask mask = ring->pending;
     while (mask) {
-        unsigned id = (unsigned)__builtin_ctz(mask);
+        unsigned id = (unsigned)__builtin_ctzll(mask);
         mask &= mask - 1;
         const AnchorConfig *ac = &anchors[id];
         GQueue *queue = &ring->requests[id];
@@ -2288,7 +2313,7 @@ static void emit_tails(TraceRing *ring, const char *stop)
             g_string_free(json, TRUE);
             free_trace_request(r);
         }
-        if (g_queue_is_empty(queue)) ring->pending &= ~(UINT32_C(1) << id);
+        if (g_queue_is_empty(queue)) ring->pending &= ~anchor_bit(id);
     }
 }
 
@@ -2351,7 +2376,7 @@ static void capture_history(GString *json, const AnchorConfig *ac, const GuestCo
         *r = (TraceRequest){ ring->seq, hit, ac->generation,
                              ctx->modules ? g_ptr_array_ref(ctx->modules) : NULL };
         g_queue_push_tail(&ring->requests[ac->id], r);
-        ring->pending |= UINT32_C(1) << ac->id;
+        ring->pending |= anchor_bit(ac->id);
         g_string_append_printf(json, ",\"history_after_requested\":%u", ac->history_after);
     }
 }
@@ -2402,7 +2427,7 @@ static bool inspect_pe_header(
     *num_sections = GUINT16_FROM_LE(*num_sections);
     *size_of_image = GUINT32_FROM_LE(*size_of_image);
     *subsystem = GUINT16_FROM_LE(*subsystem);
-    return (size_of_image[0] > 0 && size_of_image[0] <= (uint32_t)MAX_PE_IMAGE_SIZE);
+    return (size_of_image[0] > 0 && size_of_image[0] <= dump_limit);
 }
 
 static void append_hex_bytes(GString *json, const uint8_t *bytes, size_t size)
@@ -3205,7 +3230,7 @@ static FlowKey thread_key(const GuestContext *ctx, unsigned vcpu)
 
 static void refresh_active(AnchorConfig *ac)
 {
-    uint32_t bit = UINT32_C(1) << ac->id;
+    AnchorMask bit = anchor_bit(ac->id);
     bool armed = ac->source ? !ac->blocked && STAT_LOAD(ac->pending) : ac->enabled;
     if (armed && (!ac->max_count || STAT_LOAD(ac->stats.hits) < ac->max_count))
         __atomic_fetch_or(&active_anchors, bit, __ATOMIC_RELAXED);
@@ -3321,7 +3346,7 @@ static bool claim_hit(AnchorConfig *ac, uint64_t *hit)
         } while (!__atomic_compare_exchange_n(&stats->hits, &previous, *hit, true,
                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED));
         if (*hit == ac->max_count) {
-            uint32_t bit = UINT32_C(1) << ac->id;
+            AnchorMask bit = anchor_bit(ac->id);
             __atomic_fetch_and(&active_anchors, ~bit, __ATOMIC_RELAXED);
         }
     } else {
@@ -3522,15 +3547,15 @@ static void update_watch_bounds(AnchorConfig *ac)
     __atomic_store_n(&ac->watch_min, first, __ATOMIC_RELAXED);
     __atomic_store_n(&ac->watch_max, last, __ATOMIC_RELAXED);
     __atomic_store_n(&ac->watching, ac->ranges->len, __ATOMIC_RELAXED);
-    uint32_t bit = UINT32_C(1) << ac->id;
+    AnchorMask bit = anchor_bit(ac->id);
     for (uint64_t changed = ac->watch_pages ^ pages; changed; changed &= changed - 1) {
-        uint32_t *bucket = &watch_by_page[__builtin_ctzll(changed)];
+        AnchorMask *bucket = &watch_by_page[__builtin_ctzll(changed)];
         __atomic_store_n(bucket, STAT_LOAD(*bucket) ^ bit, __ATOMIC_RELAXED);
     }
     ac->watch_pages = pages;
-    uint32_t mask = STAT_LOAD(armed_watches) & ~bit;
-    for (uint32_t rest = mask; rest; rest &= rest - 1) {
-        const AnchorConfig *other = &anchors[__builtin_ctz(rest)];
+    AnchorMask mask = STAT_LOAD(armed_watches) & ~bit;
+    for (AnchorMask rest = mask; rest; rest &= rest - 1) {
+        const AnchorConfig *other = &anchors[__builtin_ctzll(rest)];
         uint64_t low = STAT_LOAD(other->watch_min), high = STAT_LOAD(other->watch_max);
         first = MIN(first, low);
         last = MAX(last, high);
@@ -3597,8 +3622,9 @@ static void reset_child_state(void)
         }
         if (map_enabled) map_reset_child();
         if (crypto_seen) {
+            if (path_slots) path_reset_child();
             g_hash_table_remove_all(crypto_seen);
-            crypto_matches = crypto_site_overflow = 0;
+            crypto_matches = crypto_site_overflow = path_matches = 0;
         }
         for (int i = 0; i < num_anchors; i++) {
             AnchorConfig *ac = &anchors[i];
@@ -3625,6 +3651,7 @@ static void vcpu_exit_cb(unsigned vcpu, void *unused)
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     if (control_fd >= 0) g_rw_lock_reader_lock(&control_gate);
     if (map_cursors) map_reset_vcpu(vcpu);
+    if (path_slots) path_release_vcpu(vcpu);
     if (filter_slots) clear_exclusion(vcpu);
     if (trace_slots) {
         TraceSlot *slot = qemu_plugin_scoreboard_find(trace_slots, vcpu);
@@ -3820,10 +3847,10 @@ static void observe_range(AnchorConfig *ac, const GuestContext *ctx, unsigned vc
 static void memory_access(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t addr, void *pc)
 {
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
-    uint32_t mask = __atomic_load_n(&armed_watches, __ATOMIC_ACQUIRE);
+    AnchorMask mask = __atomic_load_n(&armed_watches, __ATOMIC_ACQUIRE);
     if (!mask || addr > STAT_LOAD(watched_max) || addr < STAT_LOAD(watched_min)) return;
     unsigned page = (addr / PAGE_SIZE_FALLBACK) & 63;
-    uint32_t possible = STAT_LOAD(watch_by_page[page]);
+    AnchorMask possible = STAT_LOAD(watch_by_page[page]);
     if (G_UNLIKELY(addr % PAGE_SIZE_FALLBACK > PAGE_SIZE_FALLBACK - 16))
         possible |= STAT_LOAD(watch_by_page[(page + 1) & 63]);
     mask &= possible;
@@ -3840,7 +3867,7 @@ static void memory_access(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t ad
     bool resolved = false;
     uint8_t bytes[16] = { 0 };
     while (mask) {
-        unsigned id = (unsigned)__builtin_ctz(mask);
+        unsigned id = (unsigned)__builtin_ctzll(mask);
         mask &= mask - 1;
         AnchorConfig *ac = &anchors[id];
         if (!(ac->watchmode & type) || addr > STAT_LOAD(ac->watch_max) ||
@@ -3881,7 +3908,7 @@ static WriteJob *capture_stream(AnchorConfig *ac, DumpStream *stream, const Gues
             else error = "invalid_pe_header";
         } else if (!eval_expr(stream->length, ctx, &len)) {
             error = "failed_eval_dumplen";
-        } else if (!len || len > MAX_PE_IMAGE_SIZE) {
+        } else if (!len || len > dump_limit) {
             error = "invalid_dumplen";
         }
     }
@@ -4016,6 +4043,7 @@ static void execute_anchor(AnchorConfig *ac, const CallsiteData *cs, unsigned vc
         if (ac->pause_on_hit) notify_external_orchestrator(json->str);
     }
     if (ac->exit_on_hit) {
+        if (map_checkpoint_path) save_map_checkpoint();
         if (trace_slots) close_trace(get_ring(vcpu), "exit_on_hit");
         g_mutex_lock(&log_mutex);
         if (log_fd >= 0) fsync(log_fd);
@@ -4057,11 +4085,11 @@ static void on_anchor_exec(unsigned vcpu, void *udata)
 {
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     const CallsiteData *cs = udata;
-    uint32_t mask = cs->matches;
+    AnchorMask mask = cs->matches;
     bool single = !(mask & (mask - 1));
     if (!(STAT_LOAD(active_anchors) & mask)) goto inactive;
     if (single) {
-        AnchorConfig *ac = &anchors[__builtin_ctz(mask)];
+        AnchorConfig *ac = &anchors[__builtin_ctzll(mask)];
         if (ac->simple_stride) {
             if (cs->verify && !verify_pattern(ac, cs->insn_vaddr)) return;
             if (!stride_due(ac, vcpu, !cs->verify && !ac->max_count)) return;
@@ -4072,8 +4100,8 @@ static void on_anchor_exec(unsigned vcpu, void *udata)
     regs.valid = 0;
     GuestContext ctx = { .regs = &regs, .rip = cs->insn_vaddr };
     do {
-        unsigned id = (unsigned)__builtin_ctz(mask);
-        uint32_t bit = UINT32_C(1) << id;
+        unsigned id = (unsigned)__builtin_ctzll(mask);
+        AnchorMask bit = anchor_bit(id);
         mask &= mask - 1;
         /* A previous anchor on this very instruction can arm a later one. */
         if (!(STAT_LOAD(active_anchors) & bit)) continue;
@@ -4107,7 +4135,7 @@ inactive:
     /* Only the owning vCPU writes its slot. Other vCPUs retire this same
      * cached callback when they next see the global limit was reached. */
     if (single) {
-        AnchorConfig *ac = &anchors[__builtin_ctz(cs->matches)];
+        AnchorConfig *ac = &anchors[__builtin_ctzll(cs->matches)];
         if (ac->exhausted) qemu_plugin_u64_set(qemu_plugin_scoreboard_u64(ac->exhausted), vcpu, 1);
     }
 }
@@ -4147,7 +4175,8 @@ static guint callsite_hash(gconstpointer key)
 {
     const CallsiteData *site = key;
     uint64_t h = (site->insn_vaddr * UINT64_C(0x9e3779b185ebca87)) ^ site->tb_vaddr;
-    return (guint)(h ^ (h >> 32)) ^ site->matches;
+    h ^= site->matches;
+    return (guint)(h ^ (h >> 32));
 }
 
 static gboolean same_callsite(gconstpointer first, gconstpointer second)
@@ -4171,6 +4200,12 @@ typedef struct CryptoSite {
     uint64_t pc, last_space, serial;
     char *description;
 } CryptoSite;
+typedef struct PathFragment PathFragment;
+typedef struct {
+    const PathFragment *const *blocks;
+    unsigned first, last;
+} PathWitness;
+static void append_path_evidence(GString *json, const PathWitness *path);
 
 static inline qemu_plugin_u64 crypto_slot(const CryptoSite *site)
 {
@@ -4227,8 +4262,8 @@ static inline uint64_t crypto_space(uint64_t cr3)
 /* Return whether later sites in this traversal still need their own checks.
  * Only a definite exclusion can suppress a whole group. The optional
  * short TTL is the only mode that can skip loader validation. */
-static bool crypto_visit(unsigned vcpu, CryptoSite *site, const CryptoSite *last,
-                         RegisterCache *prepared)
+static bool crypto_record(unsigned vcpu, CryptoSite *site, const CryptoSite *last,
+                          RegisterCache *prepared, const PathWitness *path)
 {
     if (G_UNLIKELY(g_atomic_int_get(&child_needs_reset))) reset_child_state();
     if (STAT_LOAD(crypto_matches) >= crypto_limit ||
@@ -4275,6 +4310,7 @@ static bool crypto_visit(unsigned vcpu, CryptoSite *site, const CryptoSite *last
     g_mutex_unlock(&crypto_mutex);
     if (crypto_slots) qemu_plugin_u64_set(crypto_slot(site), vcpu, site->serial);
     if (!number) return true;
+    if (path) STAT_ADD(path_matches, 1);
 
     g_autoptr(GString) json = g_string_sized_new(256 + strlen(site->description));
     g_string_append_printf(json, "{\"event\":\"crypto_match\",\"schema_version\":2,\"ts\":%lld,"
@@ -4284,9 +4320,16 @@ static bool crypto_visit(unsigned vcpu, CryptoSite *site, const CryptoSite *last
     if (!system_emulation) g_string_append_printf(json, ",\"host_pid\":%d", (int)host_pid);
     append_context(json, NULL, &ctx);
     g_string_append(json, site->description);
+    if (path) append_path_evidence(json, path);
     g_string_append_c(json, '}');
     log_json_line(json->str);
     return true;
+}
+
+static inline bool crypto_visit(unsigned vcpu, CryptoSite *site, const CryptoSite *last,
+                                RegisterCache *prepared)
+{
+    return crypto_record(vcpu, site, last, prepared, NULL);
 }
 
 typedef struct {
@@ -4298,8 +4341,21 @@ typedef struct {
 typedef struct {
     unsigned used;
     char ids[64][32];
+} CryptoRules;
+
+typedef struct {
+    CryptoRules rules;
     GArray *refs;
 } CryptoBlock;
+
+static bool crypto_duplicate(CryptoRules *rules, const char *id)
+{
+    for (unsigned i = 0; i < rules->used; i++)
+        if (!strcmp(rules->ids[i], id)) return true;
+    if (rules->used < G_N_ELEMENTS(rules->ids))
+        g_strlcpy(rules->ids[rules->used++], id, sizeof(rules->ids[0]));
+    return false;
+}
 
 static inline qemu_plugin_u64 crypto_progress(void)
 {
@@ -4330,7 +4386,8 @@ static void crypto_discon(unsigned vcpu, enum qemu_plugin_discon_type type, uint
     (void)type;
     (void)from;
     (void)to;
-    crypto_drain(vcpu, unused);
+    if (crypto_slots && crypto_batches) crypto_drain(vcpu, unused);
+    if (path_slots) path_reset_vcpu(vcpu);
 }
 
 static void crypto_exec(unsigned vcpu, void *data)
@@ -4458,20 +4515,11 @@ static void crypto_instrument_block(GArray *refs)
         QEMU_PLUGIN_INLINE_STORE_U64, crypto_progress(), 0);
 }
 
-static void crypto_register_match(const CryptoMatch *m, void *data)
+static CryptoSite *crypto_intern(const CryptoMatch *m, const char *symbol)
 {
-    if (!m->count) return;
-    CryptoBlock *block = data;
-    if (crypto_compact) {
-        for (unsigned i = 0; i < block->used; i++)
-            if (!strcmp(block->ids[i], m->id)) return;
-        if (block->used < G_N_ELEMENTS(block->ids))
-            g_strlcpy(block->ids[block->used++], m->id, sizeof(block->ids[0]));
-    }
     CryptoInsn *last = m->evidence[m->count-1];
     g_autoptr(GString) desc = g_string_sized_new(256 + m->count * 96);
     json_string(desc, "disas", last->text);
-    const char *symbol = qemu_plugin_insn_symbol(last->insn);
     if (symbol && *symbol) json_string(desc, "symbol", symbol);
     g_string_append(desc, ",\"crypto\":{\"rule_id\":\"");
     append_json_escaped(desc, m->id);
@@ -4481,6 +4529,7 @@ static void crypto_register_match(const CryptoMatch *m, void *data)
     json_string(desc, "scope", m->level == CRYPTO_EXACT ? "instruction" :
                 m->level == CRYPTO_HINT ? "operation" : "pattern");
     json_string(desc, "reason", m->reason);
+    if (m->instruction_only) g_string_append(desc, ",\"instruction_only\":true");
     for (unsigned i = 0; i < m->count; i++) {
         if (m->evidence[i]->stack_flow) {
             g_string_append(desc, ",\"stack_flow\":true");
@@ -4508,10 +4557,10 @@ static void crypto_register_match(const CryptoMatch *m, void *data)
     if (!site) {
         /* Bound speculative translations too. They do not consume the
          * executed-match budget, and disappear when QEMU flushes the TBs. */
-        if (g_hash_table_size(crypto_sites) >= MAX(1024, crypto_limit)) {
+        if (g_hash_table_size(crypto_sites) >= crypto_site_limit) {
             STAT_ADD(crypto_site_overflow, 1);
             g_mutex_unlock(&crypto_mutex);
-            return;
+            return NULL;
         }
         site = g_new0(CryptoSite, 1);
         site->pc = last->pc;
@@ -4520,6 +4569,18 @@ static void crypto_register_match(const CryptoMatch *m, void *data)
         g_hash_table_insert(crypto_sites, site->description, site);
     }
     g_mutex_unlock(&crypto_mutex);
+    return site;
+}
+
+static void crypto_register_match(const CryptoMatch *m, void *data)
+{
+    if (!m->count || m->evidence[0]->pc < crypto_from ||
+        m->evidence[m->count-1]->pc > crypto_to) return;
+    CryptoBlock *block = data;
+    if (crypto_compact && crypto_duplicate(&block->rules, m->id)) return;
+    CryptoInsn *last = m->evidence[m->count-1];
+    CryptoSite *site = crypto_intern(m, qemu_plugin_insn_symbol(last->insn));
+    if (!site) return;
     if (!crypto_batches) {
         crypto_instrument(last->insn, site);
         return;
@@ -4536,7 +4597,7 @@ typedef struct {
 
 #ifdef ANCHOR_WITH_CAPSTONE
 /* QEMU's one-off disassembler can open a fresh decoder for each call.
- * Reuse one local decoder per candidate block. Only use the header ABI
+ * Pool independent decoders across blocks. Only use the header ABI
  * we built with, and always respect QEMU's instruction boundaries. */
 static struct {
     void *handle;
@@ -4567,12 +4628,91 @@ static void load_decoder(void)
     }
     decoder.handle = lib;
 }
+
+typedef struct DecodeSession {
+    csh handle;
+    cs_insn *insn;
+    struct DecodeSession *next;
+} DecodeSession;
+static GMutex decoder_mutex;
+static DecodeSession *decoder_pool;
+
+static void decoder_destroy(DecodeSession *session)
+{
+    if (session->insn) decoder.destroy(session->insn, 1);
+    if (session->handle) decoder.close(&session->handle);
+    g_free(session);
+}
+
+static DecodeSession *decoder_acquire(void)
+{
+    if (!decoder.handle) return NULL;
+    g_mutex_lock(&decoder_mutex);
+    DecodeSession *session = decoder_pool;
+    if (session) decoder_pool = session->next;
+    g_mutex_unlock(&decoder_mutex);
+    if (session) return session;
+    session = g_new0(DecodeSession, 1);
+    cs_mode mode = guest_max_addr == UINT32_MAX ? CS_MODE_32 : CS_MODE_64;
+    if (decoder.open(CS_ARCH_X86, mode, &session->handle) == CS_ERR_OK &&
+        decoder.option(session->handle, CS_OPT_SYNTAX, CS_OPT_SYNTAX_ATT) == CS_ERR_OK)
+        session->insn = decoder.alloc(session->handle);
+    if (session->insn) return session;
+    decoder_destroy(session);
+    return NULL;
+}
+
+static void decoder_return(DecodeSession *session)
+{
+    g_mutex_lock(&decoder_mutex);
+    session->next = decoder_pool;
+    decoder_pool = session;
+    g_mutex_unlock(&decoder_mutex);
+}
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(DecodeSession, decoder_return)
+
+static char *decode_text(DecodeSession *session, const CryptoInsn *op)
+{
+    size_t left = op->size;
+    uint64_t address = op->pc;
+    const uint8_t *bytes = op->bytes;
+    if (!session || !decoder.next(session->handle, &bytes, &left, &address, session->insn) ||
+        left || !*session->insn->mnemonic) return NULL;
+    return g_strstrip(g_strconcat(session->insn->mnemonic, " ", session->insn->op_str, NULL));
+}
 #endif
+
+/* The frame tracker can only start from a direct MOV to a stack slot.
+ * Most optimized blocks have no such store, so keep the cheap decoder
+ * for them even when adaptive spill recognition is enabled. */
+static bool crypto_track_frame(const CryptoInsn *ops, size_t count)
+{
+    if (!crypto_auto_spills) return crypto_spills;
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *p = ops[i].bytes;
+        unsigned n = ops[i].size;
+        while (n > 1 && ((*p >= 0x40 && *p <= 0x4f) || *p == 0x66 || *p == 0x67 || *p == 0x36)) {
+            p++;
+            n--;
+        }
+        if (n >= 2 && (*p == 0x89 || *p == 0xc7) && (p[1] & 0xc0) != 0xc0 &&
+            ((p[1] & 7) == 4 || (p[1] & 7) == 5)) return true;
+    }
+    return false;
+}
+
+#include "crypto_path.h"
 
 static void scan_crypto(struct qemu_plugin_tb *tb)
 {
     PROFILE_SCOPE(PROF_SCAN);
     size_t count = qemu_plugin_tb_n_insns(tb);
+    uint64_t pc = qemu_plugin_tb_vaddr(tb);
+    if (!count || pc > crypto_to || (pc < crypto_from &&
+        qemu_plugin_insn_vaddr(qemu_plugin_tb_get_insn(tb, count-1)) < crypto_from)) {
+        if (path_slots) path_break(tb);
+        return;
+    }
     CryptoRaw local[STACK_TB_INSNS];
     g_autofree CryptoRaw *extra = count > STACK_TB_INSNS ? g_new(CryptoRaw, count) : NULL;
     CryptoRaw *raw = extra ? extra : local;
@@ -4594,72 +4734,74 @@ static void scan_crypto(struct qemu_plugin_tb *tb)
     rotations += MIN(lefts, rights);
     bool software = (crypto_minimum < CRYPTO_EXACT && ((rotations >= 2 && count >= 5) || masks >= 2)) ||
                     (crypto_minimum <= CRYPTO_PARTIAL && (shuffles >= 8 || tables >= 16));
-    if (!hardware && !software) return;
+    bool path = path_slots != NULL;
+    if (path && (pc < crypto_from || (crypto_to != UINT64_MAX &&
+            qemu_plugin_insn_vaddr(raw[count-1].insn) > crypto_to) ||
+            STAT_LOAD(path_bytes) + sizeof(PathFragment) > crypto_path_budget)) {
+        if (pc >= crypto_from && STAT_LOAD(path_bytes) + sizeof(PathFragment) > crypto_path_budget)
+            STAT_ADD(path_overflow, 1);
+        path_break(tb);
+        path = false;
+    }
+    if (!hardware && !software && !path) return;
     CryptoBlock block;
-    block.used = 0;
+    block.rules.used = 0;
     block.refs = NULL;
     /* A named ISA instruction is self-contained. Only software patterns
      * need instruction nodes and strings for the entire candidate block. */
-    CryptoInsn *ops = software ? g_new0(CryptoInsn, count) : NULL;
 #ifdef ANCHOR_WITH_CAPSTONE
-    csh handle = 0;
-    cs_insn *decoded = NULL;
-    cs_mode mode = guest_max_addr == UINT32_MAX ? CS_MODE_32 : CS_MODE_64;
-    /* In system mode the actual code segment can also be 16-bit. Use the
-     * emulator's disassembler there, which knows the live translation mode. */
-    if (!system_emulation && decoder.handle && decoder.open(CS_ARCH_X86, mode, &handle) == CS_ERR_OK &&
-        decoder.option(handle, CS_OPT_SYNTAX, CS_OPT_SYNTAX_ATT) == CS_ERR_OK)
-        decoded = decoder.alloc(handle);
+    /* System mode can contain 16-bit code. Let QEMU decode according to
+     * the live code segment there. In linux-user, defer uninteresting
+     * instructions until an executed path actually warrants a scan. */
+    if (path && decoder.handle && !software && !hardware) {
+        path_instrument(tb, NULL, raw, count);
+        return;
+    }
+    g_autoptr(DecodeSession) session = decoder_acquire();
 #endif
+    CryptoInsn *ops = software || path ? g_new0(CryptoInsn, count) : NULL;
     size_t start = 0;
     uint64_t next = 0;
     for (size_t i = 0; i < count; i++) {
-        if (!software && raw[i].probe != CHECK_ISA) continue;
+        if (!ops && raw[i].probe != CHECK_ISA) continue;
         CryptoInsn single;
-        CryptoInsn *op = software ? &ops[i] : &single;
-        if (!software) single = (CryptoInsn){0};
+        CryptoInsn *op = ops ? &ops[i] : &single;
+        if (!ops) single = (CryptoInsn){0};
         op->insn = raw[i].insn;
         op->pc = qemu_plugin_insn_vaddr(op->insn);
         op->size = raw[i].size;
         memcpy(op->bytes, raw[i].bytes, op->size);
 #ifdef ANCHOR_WITH_CAPSTONE
-        const uint8_t *bytes = op->bytes;
-        size_t left = op->size;
-        uint64_t address = op->pc;
-        if (decoded && decoder.next(handle, &bytes, &left, &address, decoded) && !left && *decoded->mnemonic)
-            op->text = g_strconcat(decoded->mnemonic, " ", decoded->op_str, NULL);
+        op->text = decode_text(session, op);
 #endif
         if (!op->text) op->text = qemu_plugin_insn_disas(op->insn);
         if (op->text) g_strstrip(op->text);
         if (raw[i].probe == CHECK_ISA)
             crypto_isa(op, crypto_minimum, crypto_register_match, &block);
-        if (!software) {
+        if (!ops) {
             g_free(op->text);
             continue;
         }
         if (!op->text || !*op->text || (i && op->pc != next)) {
-            if (i >= start + 4)
-                crypto_software(ops + start, i - start, crypto_minimum, crypto_spills,
+            if (software && i >= start + 4)
+                crypto_software(ops + start, i - start, crypto_minimum, crypto_track_frame(ops + start, i - start),
                                 crypto_register_match, &block);
             start = i + (!op->text || !*op->text);
         }
         next = op->pc + op->size;
     }
     if (software && count >= start + 4)
-        crypto_software(ops + start, count - start, crypto_minimum, crypto_spills,
+        crypto_software(ops + start, count - start, crypto_minimum, crypto_track_frame(ops + start, count - start),
                         crypto_register_match, &block);
     if (block.refs) {
         crypto_instrument_block(block.refs);
         g_array_unref(block.refs);
     }
+    if (path) path_instrument(tb, ops, raw, count);
     if (ops) {
         for (size_t i = 0; i < count; i++) g_free(ops[i].text);
         g_free(ops);
     }
-#ifdef ANCHOR_WITH_CAPSTONE
-    if (decoded) decoder.destroy(decoded, 1);
-    if (handle) decoder.close(&handle);
-#endif
 }
 
 static void flush_callsites(void *userdata)
@@ -4670,15 +4812,16 @@ static void flush_callsites(void *userdata)
         if (crypto_slots) crypto_drain_all();
         crypto_refs = 0;
     }
+    if (path_slots) path_flush();
     if (crypto_sites) g_hash_table_remove_all(crypto_sites);
 }
 
 static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, uint64_t tb_addr,
-                                uint32_t active, const uint8_t *bytes, size_t available)
+                                AnchorMask active, const uint8_t *bytes, size_t available)
 {
-    uint32_t candidates = by_address[addr & 255];
+    AnchorMask candidates = by_address[addr & 255];
     if (available) {
-        uint32_t sigs = by_first_byte[bytes[0]];
+        AnchorMask sigs = by_first_byte[bytes[0]];
         if (available > 1) sigs &= by_second_byte[bytes[1]];
         candidates |= sigs;
     }
@@ -4686,7 +4829,7 @@ static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, ui
     if (!candidates) return;
     CallsiteData key = { .insn_vaddr = addr, .tb_vaddr = tb_addr };
     while (candidates) {
-        unsigned index = (unsigned)__builtin_ctz(candidates);
+        unsigned index = (unsigned)__builtin_ctzll(candidates);
         candidates &= candidates - 1;
         const AnchorConfig *anchor = &anchors[index];
         if (anchor->use_va) {
@@ -4701,7 +4844,7 @@ static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, ui
             continue;
         }
 
-        uint32_t bit = UINT32_C(1) << index;
+        AnchorMask bit = anchor_bit(index);
         key.matches |= bit;
         if (anchor->use_sig && available < anchor->sig_len) key.verify |= bit;
     }
@@ -4724,7 +4867,7 @@ static void register_candidates(struct qemu_plugin_insn *insn, uint64_t addr, ui
     }
     g_mutex_unlock(&callsite_mutex);
     const AnchorConfig *only = !(key.matches & (key.matches - 1)) ?
-                               &anchors[__builtin_ctz(key.matches)] : NULL;
+                               &anchors[__builtin_ctzll(key.matches)] : NULL;
     if (only && only->simple_stride && only->vcpu_attempt && !only->max_count && !key.verify) {
         qemu_plugin_u64 count = qemu_plugin_scoreboard_u64_in_struct(
             only->vcpu_attempt, VcpuAttempts, count);
@@ -4758,7 +4901,7 @@ static void instrument_watch(struct qemu_plugin_insn *insn, uint64_t addr)
         (enum qemu_plugin_mem_rw)watch_types, (void *)(uintptr_t)addr);
 }
 
-static void scan_signatures(struct qemu_plugin_tb *tb, size_t count, uint64_t tb_addr, uint32_t active)
+static void scan_signatures(struct qemu_plugin_tb *tb, size_t count, uint64_t tb_addr, AnchorMask active)
 {
     InsnInfo stack_info[STACK_TB_INSNS];
     uint8_t stack_bytes[STACK_TB_INSNS * 16];
@@ -4781,7 +4924,7 @@ static void scan_signatures(struct qemu_plugin_tb *tb, size_t count, uint64_t tb
         }
         if (watch_types) instrument_watch(insn, addr);
         size_t size = qemu_plugin_insn_data(insn, bytes + used, 16);
-        uint32_t possible = by_address[addr & 255] | (size ? by_first_byte[bytes[used]] : 0);
+        AnchorMask possible = by_address[addr & 255] | (size ? by_first_byte[bytes[used]] : 0);
         if (possible & active) info[pending++] = (InsnInfo){ insn, addr, used };
         next = addr + size;
         used += size;
@@ -4797,7 +4940,7 @@ static void vcpu_tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
         scan_crypto(tb);
     /* With live controls a disabled anchor may be rearmed while this TB
      * is already cached, so it must retain its execution callback. */
-    uint32_t active = control_fd >= 0 ? configured_anchors : (STAT_LOAD(active_anchors) | linked_targets);
+    AnchorMask active = control_fd >= 0 ? configured_anchors : (STAT_LOAD(active_anchors) | linked_targets);
     if (!active && !trace_size && !watch_types) return;
     uint64_t tb_addr = qemu_plugin_tb_vaddr(tb);
     if (trace_size) {
@@ -4829,7 +4972,7 @@ static void index_anchor(AnchorConfig *anchor)
 {
     if (anchor->source || anchor->onchange || anchor->watch_thread || anchor->every_per_vcpu)
         thread_state = true;
-    uint32_t bit = UINT32_C(1) << anchor->id;
+    AnchorMask bit = anchor_bit(anchor->id);
     if (anchor->history) {
         history_anchors |= bit;
         if (control_path || anchor->source || (anchor->enabled && !anchor->max_count))
@@ -4907,16 +5050,17 @@ static const char *explain_anchor(const AnchorConfig *ac)
     return "no_execution_match";
 }
 
-static void append_statistics(GString *json, uint32_t mask)
+static void append_statistics(GString *json, AnchorMask mask)
 {
     if (profiler_enabled) append_profile(json);
-    if (map_enabled) append_map_stats(json);
+    if (map_enabled) append_map_stats(json, false);
     if (crypto_enabled) {
         uint64_t n = STAT_LOAD(crypto_matches);
         g_string_append_printf(json, ",\"crypto_matches\":%llu,\"crypto_limit_reached\":%s,"
                                "\"crypto_site_overflow\":%llu", (unsigned long long)n,
                                n >= crypto_limit ? "true" : "false",
                                (unsigned long long)STAT_LOAD(crypto_site_overflow));
+        if (path_slots) append_path_statistics(json);
     }
     bool running = g_atomic_int_get(&writer_running);
     if (running) g_mutex_lock(&writer_mutex);
@@ -4931,7 +5075,7 @@ static void append_statistics(GString *json, uint32_t mask)
                            (unsigned long long)queued, (unsigned long long)peak);
     bool comma = false;
     for (int i = 0; i < num_anchors; i++) {
-        uint32_t bit = UINT32_C(1) << i;
+        AnchorMask bit = anchor_bit(i);
         if (!(mask & bit)) continue;
         const AnchorConfig *ac = &anchors[i];
         g_string_append_printf(json, "%s{\"id\":%d,\"enabled\":%s,\"active\":%s,\"generation\":%llu",
@@ -4994,14 +5138,14 @@ static void append_statistics(GString *json, uint32_t mask)
     g_string_append_c(json, ']');
 }
 
-static uint32_t control_mask(const char *target)
+static AnchorMask control_mask(const char *target)
 {
     if (!strcmp(target, "all") || !strcmp(target, "*")) return configured_anchors;
     for (int i = 0; i < num_anchors; i++) {
         char number[16];
         g_snprintf(number, sizeof(number), "%d", i);
         if (!strcmp(number, target) || !g_strcmp0(anchors[i].name, target))
-            return UINT32_C(1) << i;
+            return anchor_bit(i);
     }
     return 0;
 }
@@ -5016,6 +5160,13 @@ static char *run_control_command(char *line)
         *target++ = '\0';
         target = g_strstrip(target);
     }
+    if (!strcmp(command, "checkpoint")) {
+        if (target) return g_strdup("{\"ok\":false,\"error\":\"unexpected_argument\"}\n");
+        if (!map_checkpoint_path) return g_strdup("{\"ok\":false,\"error\":\"checkpoint_disabled\"}\n");
+        if (!save_map_checkpoint()) return g_strdup("{\"ok\":false,\"error\":\"checkpoint_failed\"}\n");
+        return g_strdup_printf("{\"ok\":true,\"map_checkpoints\":%llu}\n",
+                               (unsigned long long)STAT_LOAD(checkpoint_count));
+    }
     bool why = !strcmp(command, "why");
     bool stats = why || !strcmp(command, "stats");
     bool reset = !strcmp(command, "reset");
@@ -5025,8 +5176,10 @@ static char *run_control_command(char *line)
         return g_strdup("{\"ok\":false,\"error\":\"unknown_command\"}\n");
     if (!stats && !target)
         return g_strdup("{\"ok\":false,\"error\":\"missing_anchor\"}\n");
-    uint32_t mask = target ? control_mask(target) : configured_anchors;
-    if (!mask) return g_strdup("{\"ok\":false,\"error\":\"unknown_anchor\"}\n");
+    AnchorMask mask = target ? control_mask(target) : configured_anchors;
+    bool all = !target || !strcmp(target, "all") || !strcmp(target, "*");
+    if (!mask && !(stats && all))
+        return g_strdup("{\"ok\":false,\"error\":\"unknown_anchor\"}\n");
 
     GString *json = g_string_new("{\"ok\":true,\"schema_version\":2");
     if (why) json_string(json, "command", "why");
@@ -5034,7 +5187,7 @@ static char *run_control_command(char *line)
         g_rw_lock_writer_lock(&control_gate);
         if (reset) flush_writer_queue();
         for (int i = 0; i < num_anchors; i++) {
-            uint32_t bit = UINT32_C(1) << i;
+            AnchorMask bit = anchor_bit(i);
             if (!(mask & bit)) continue;
             AnchorConfig *ac = &anchors[i];
             if (unwatch || reset || !enable) disarm_watches(ac);
@@ -5149,10 +5302,12 @@ static void before_user_fork(void)
 {
     if (control_fd >= 0) g_rw_lock_writer_lock(&control_gate);
     flush_writer_queue();
+    if (map_checkpoint_path && !fork_child) g_mutex_lock(&checkpoint_io);
 }
 
 static void after_user_fork_parent(void)
 {
+    if (map_checkpoint_path && !fork_child) g_mutex_unlock(&checkpoint_io);
     if (control_fd >= 0) g_rw_lock_writer_unlock(&control_gate);
 }
 
@@ -5160,6 +5315,7 @@ static void after_user_fork_child(void)
 {
     host_pid = getpid();
     fork_child = true;
+    checkpoint_thread = NULL;
     g_atomic_int_set(&child_needs_reset, 1);
     if (control_fd >= 0) close(control_fd);
     control_fd = -1;
@@ -5206,6 +5362,7 @@ static void free_config(void)
     g_clear_pointer(&dump_dir, g_free);
     g_clear_pointer(&log_path, g_free);
     g_clear_pointer(&report_path, g_free);
+    g_clear_pointer(&map_checkpoint_path, g_free);
     if (report_remaining) {
         munmap(report_remaining, sizeof(*report_remaining));
         report_remaining = NULL;
@@ -5229,6 +5386,7 @@ static void plugin_atexit_cb(void *userdata)
 
     if (crypto_slots && crypto_batches) crypto_drain_all();
     stop_control();
+    stop_checkpoints();
 
     if (g_atomic_int_get(&writer_running)) {
         flush_writer_queue();
@@ -5285,8 +5443,19 @@ static void plugin_atexit_cb(void *userdata)
     g_mutex_unlock(&log_mutex);
 
 #ifdef ANCHOR_WITH_CAPSTONE
+    while (decoder_pool) {
+        DecodeSession *session = decoder_pool;
+        decoder_pool = session->next;
+        decoder_destroy(session);
+    }
     if (decoder.handle) dlclose(decoder.handle);
 #endif
+    if (path_slots) {
+        path_flush();
+        g_clear_pointer(&path_fragments, g_ptr_array_unref);
+        qemu_plugin_scoreboard_free(path_slots);
+        path_slots = NULL;
+    }
     if (filter_slots) {
         int n = qemu_plugin_num_vcpus();
         for (int i = 0; i < n; i++) clear_exclusion((unsigned)i);
@@ -5477,8 +5646,10 @@ static const struct { const char *key; bool *value; } global_flags[] = {
     { "fsync_every", &opt_fsync_every }, { "async_write", &opt_async_write },
     { "peb_walk", &peb_cfg.enabled }, { "crypto", &crypto_enabled },
     { "crypto_compact", &crypto_compact }, { "crypto_spills", &crypto_spills },
+    { "crypto_cross_tb", &crypto_cross_tb },
     { "profiler", &profiler_enabled },
-    { "exec_map", &map_enabled }, { "map_edges", &map_edges }, { "map_modules", &map_modules }
+    { "exec_map", &map_enabled }, { "map_edges", &map_edges }, { "map_modules", &map_modules },
+    { "map_recover", &map_recover }
 };
 
 static const struct { const char *key; uint64_t *value; } offsets[] = {
@@ -5492,9 +5663,10 @@ static bool global_key(const char *key)
 {
     static const char *const other[] = {
         "out", "dumpdir", "sock", "control", "report", "report_bytes",
-        "guest_bits", "peb_ttl", "queue_bytes", "dedup_entries",
+        "guest_bits", "peb_ttl", "queue_bytes", "dedup_entries", "dump_limit",
         "crypto_limit", "crypto_min", "crypto_module", "crypto_process", "crypto_filter_ttl",
-        "map_from", "map_to", "map_limit", "map_edge_limit",
+        "crypto_from", "crypto_to", "crypto_site_limit", "crypto_window", "crypto_path_bytes",
+        "map_from", "map_to", "map_limit", "map_edge_limit", "map_inline_limit", "map_checkpoint", "map_interval",
         "history_bytes", "write_retries", "retry_ms", "zstd_level", NULL
     };
     for (size_t i = 0; i < G_N_ELEMENTS(global_flags); i++)
@@ -5556,6 +5728,10 @@ static bool parse_global(const char *key, const char *val)
 {
     for (size_t i = 0; i < G_N_ELEMENTS(global_flags); i++)
         if (!strcmp(key, global_flags[i].key)) {
+            if (global_flags[i].value == &crypto_spills) {
+                crypto_auto_spills = !strcmp(val, "auto");
+                if (crypto_auto_spills) { crypto_spills = false; return true; }
+            }
             if (global_flags[i].value == &opt_sha256) sha256_configured = true;
             if (global_flags[i].value == &opt_entropy) entropy_configured = true;
             return parse_bool_opt(val, global_flags[i].value);
@@ -5579,14 +5755,35 @@ static bool parse_global(const char *key, const char *val)
         replace_string(control ? &control_path : &notify_sock_path, path);
     } else if (!strcmp(key, "guest_bits")) {
         return true; /* already applied before any explicit offsets */
+    } else if (!strcmp(key, "map_checkpoint")) {
+        if (!*val) return false;
+        g_free(map_checkpoint_path);
+        map_checkpoint_path = g_canonicalize_filename(val, NULL);
+    } else if (!strcmp(key, "map_interval")) {
+        double seconds;
+        if (!parse_double_opt(val, &seconds) || (seconds && seconds < 0.1) || seconds > 86400) return false;
+        checkpoint_interval_us = (gint64)(seconds * 1e6);
+        checkpoint_interval_set = true;
     } else if (!strcmp(key, "map_from")) {
         return parse_u64_opt(val, &map_from);
     } else if (!strcmp(key, "map_to")) {
         return parse_u64_opt(val, &map_to);
     } else if (!strcmp(key, "map_limit")) {
-        return parse_u64_opt(val, &map_limit) && map_limit && map_limit <= 65536;
+        return parse_u64_opt(val, &map_limit) && map_limit && map_limit <= (1U << 24);
+    } else if (!strcmp(key, "map_inline_limit")) {
+        return parse_u64_opt(val, &map_inline_limit) && map_inline_limit <= MAP_INLINE_MAX;
     } else if (!strcmp(key, "map_edge_limit")) {
-        return parse_u64_opt(val, &map_edge_limit) && map_edge_limit && map_edge_limit <= 262144;
+        return parse_u64_opt(val, &map_edge_limit) && map_edge_limit && map_edge_limit <= (1U << 25);
+    } else if (!strcmp(key, "crypto_from")) {
+        return parse_u64_opt(val, &crypto_from);
+    } else if (!strcmp(key, "crypto_to")) {
+        return parse_u64_opt(val, &crypto_to);
+    } else if (!strcmp(key, "crypto_site_limit")) {
+        return parse_u64_opt(val, &crypto_site_limit) && crypto_site_limit && crypto_site_limit <= (1U << 22);
+    } else if (!strcmp(key, "crypto_window")) {
+        return parse_u64_opt(val, &crypto_window) && crypto_window >= 16 && crypto_window <= 256;
+    } else if (!strcmp(key, "crypto_path_bytes")) {
+        return parse_size(val, &crypto_path_budget) && crypto_path_budget && crypto_path_budget <= (1U << 30);
     } else if (!strcmp(key, "crypto_filter_ttl")) {
         double seconds;
         if (!parse_double_opt(val, &seconds) || seconds > 1) return false;
@@ -5596,7 +5793,7 @@ static bool parse_global(const char *key, const char *val)
         if (!parse_double_opt(val, &seconds) || seconds * 1e6 >= 0x1p63) return false;
         peb_cfg.ttl_us = (gint64)(seconds * 1e6);
     } else if (!strcmp(key, "crypto_limit")) {
-        return parse_u64_opt(val, &crypto_limit) && crypto_limit && crypto_limit <= 65536;
+        return parse_u64_opt(val, &crypto_limit) && crypto_limit && crypto_limit <= (1U << 20);
     } else if (!strcmp(key, "crypto_min")) {
         for (size_t i = 0; i < G_N_ELEMENTS(crypto_levels); i++) {
             if (!strcmp(val, crypto_levels[i])) { crypto_minimum = (CryptoLevel)i; return true; }
@@ -5611,6 +5808,8 @@ static bool parse_global(const char *key, const char *val)
         return parse_u64_opt(val, &dedup_limit);
     } else if (!strcmp(key, "queue_bytes")) {
         return parse_size(val, &queue_bytes_limit);
+    } else if (!strcmp(key, "dump_limit")) {
+        return parse_size(val, &dump_limit) && dump_limit && dump_limit <= (UINT64_C(2) << 30);
     } else if (!strcmp(key, "history_bytes")) {
         return parse_size(val, &history_limit);
     } else if (!strcmp(key, "write_retries")) {
@@ -5741,7 +5940,7 @@ static bool parse_anchor_option(AnchorConfig *ac, const char *key, const char *v
         return !ac->watchlen && compile_expr(ac->id, key, val, &ac->watchlen);
     else if (!strcmp(key, "watch_shadow")) {
         ac->watch_options = true;
-        return parse_size(val, &ac->watch_shadow) && ac->watch_shadow <= MAX_PE_IMAGE_SIZE;
+        return parse_size(val, &ac->watch_shadow) && ac->watch_shadow <= DEFAULT_DUMP_LIMIT;
     } else if (!strcmp(key, "watch_count")) {
         ac->watch_options = true;
         return parse_u64_opt(val, &ac->watch_count);
@@ -5910,7 +6109,7 @@ static bool link_anchors(void)
             }
             a->target = &anchors[j];
             anchors[j].source = a;
-            linked_targets |= UINT32_C(1) << j;
+            linked_targets |= anchor_bit(j);
             break;
         }
         if (!a->target) {
@@ -5954,21 +6153,30 @@ static bool same_output(const char *left, const char *right)
         return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
     g_autofree char *x = g_canonicalize_filename(left, NULL);
     g_autofree char *y = g_canonicalize_filename(right, NULL);
-    return !strcmp(x, y);
+    if (!strcmp(x, y)) return true;
+    /* Neither output may exist yet. An alias of the parent directory
+     * must not let a subsequent rename replace the log or HTML file. */
+    g_autofree char *xn = g_path_get_basename(x);
+    g_autofree char *yn = g_path_get_basename(y);
+    if (strcmp(xn, yn)) return false;
+    g_autofree char *xd = g_path_get_dirname(x);
+    g_autofree char *yd = g_path_get_dirname(y);
+    return !stat(xd, &a) && !stat(yd, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
-static bool check_report(int argc, char **argv)
+static bool check_output_path(const char *path, const char *opt, int argc, char **argv)
 {
     struct stat info;
-    if (!*report_path || (!lstat(report_path, &info) && !S_ISREG(info.st_mode)) ||
-        same_output(report_path, log_path) || same_output(report_path, control_path) ||
-        same_output(report_path, notify_sock_path) || same_output(report_path, dump_dir)) {
-        fprintf(stderr, "[anchor] report= needs a separate regular file\n");
+    if (!*path || (!lstat(path, &info) && !S_ISREG(info.st_mode)) ||
+        same_output(path, log_path) || same_output(path, control_path) ||
+        same_output(path, notify_sock_path) || same_output(path, dump_dir) ||
+        (path == map_checkpoint_path && same_output(path, report_path))) {
+        fprintf(stderr, "[anchor] %s= needs a separate regular file\n", opt);
         return false;
     }
     for (int i = 0; i < argc; i++) {
-        if (g_str_has_prefix(argv[i], "config=") && same_output(report_path, argv[i] + 7)) {
-            fprintf(stderr, "[anchor] Refusing to overwrite config file %s with report=\n", report_path);
+        if (g_str_has_prefix(argv[i], "config=") && same_output(path, argv[i] + 7)) {
+            fprintf(stderr, "[anchor] Refusing to overwrite config file %s with %s=\n", path, opt);
             return false;
         }
     }
@@ -6037,8 +6245,18 @@ static int parse_options(int argc, char **argv, bool check_only)
         fprintf(stderr, "[anchor] crypto_module and crypto_process require peb_walk=1\n");
         return -1;
     }
+    if (!crypto_site_limit) crypto_site_limit = MAX(1024, crypto_limit);
+    if (crypto_from > crypto_to || (crypto_cross_tb && !crypto_enabled)) {
+        fprintf(stderr, "[anchor] crypto_cross_tb needs crypto=1 and crypto_from must not exceed crypto_to\n");
+        return -1;
+    }
+    if (crypto_minimum == CRYPTO_EXACT) crypto_cross_tb = false;
     if ((map_edges && !map_enabled) || map_from > map_to) {
         fprintf(stderr, "[anchor] map_edges requires exec_map=1 and map_from must not exceed map_to\n");
+        return -1;
+    }
+    if ((map_checkpoint_path && !map_enabled) || (checkpoint_interval_set && !map_checkpoint_path)) {
+        fprintf(stderr, "[anchor] map_checkpoint needs exec_map=1 and map_interval needs map_checkpoint\n");
         return -1;
     }
     if (!num_anchors && !crypto_enabled && !map_enabled) {
@@ -6049,7 +6267,8 @@ static int parse_options(int argc, char **argv, bool check_only)
         if (!validate_anchor(&anchors[i])) return -1;
     if (!link_anchors()) return -1;
 #ifdef ANCHOR_VIEWER_FILE
-    if (same_output(ANCHOR_VIEWER_FILE, log_path) || same_output(ANCHOR_VIEWER_FILE, report_path)) {
+    if (same_output(ANCHOR_VIEWER_FILE, log_path) || same_output(ANCHOR_VIEWER_FILE, report_path) ||
+        same_output(ANCHOR_VIEWER_FILE, map_checkpoint_path)) {
         fprintf(stderr, "[anchor] Refusing to overwrite the external viewer\n");
         return -1;
     }
@@ -6067,9 +6286,7 @@ static int parse_options(int argc, char **argv, bool check_only)
         }
     }
     if (control_path) {
-        g_autofree char *sock = notify_sock_path ? g_canonicalize_filename(notify_sock_path, NULL) : NULL;
-        g_autofree char *out = log_path ? g_canonicalize_filename(log_path, NULL) : NULL;
-        if (!g_strcmp0(control_path, sock) || !g_strcmp0(control_path, out)) {
+        if (same_output(control_path, notify_sock_path) || same_output(control_path, log_path)) {
             fprintf(stderr, "[anchor] control= needs a separate path from sock= and out=\n");
             return -1;
         }
@@ -6079,11 +6296,20 @@ static int parse_options(int argc, char **argv, bool check_only)
         return -1;
     }
     if (report_path) {
-        if (!check_report(argc, argv)) return -1;
+        if (!check_output_path(report_path, "report", argc, argv)) return -1;
         if (!sha256_configured) opt_sha256 = true;
         if (!entropy_configured) opt_entropy = true;
     }
+    if (map_checkpoint_path && !check_output_path(map_checkpoint_path, "map_checkpoint", argc, argv)) return -1;
     if (check_only) return 0;
+    if (map_checkpoint_path) {
+        g_autofree char *dir = g_path_get_dirname(map_checkpoint_path);
+        if (g_mkdir_with_parents(dir, 0700)) {
+            fprintf(stderr, "[anchor] Cannot create map directory %s: %s\n", dir, g_strerror(errno));
+            return -1;
+        }
+        if (!check_output_path(map_checkpoint_path, "map_checkpoint", argc, argv)) return -1;
+    }
     if (!bind_control()) return -1;
 
     if (dump_dir && (!*dump_dir || g_mkdir_with_parents(dump_dir, 0700) != 0)) {
@@ -6104,7 +6330,7 @@ static int parse_options(int argc, char **argv, bool check_only)
         }
     }
 
-    if (report_path && (!check_report(argc, argv) || !open_report())) {
+    if (report_path && (!check_output_path(report_path, "report", argc, argv) || !open_report())) {
         if (log_fd >= 0) { close(log_fd); log_fd = -1; }
         return -1;
     }
@@ -6158,8 +6384,13 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         if (crypto_limit >= 3 && (system_emulation || !peb_cfg.enabled)) {
             crypto_batches = g_new0(CryptoReceipt, CRYPTO_RECEIPTS);
             if (system_emulation) crypto_gate = qemu_plugin_scoreboard_new(sizeof(uint64_t));
-            else qemu_plugin_register_vcpu_discon_cb(id, QEMU_PLUGIN_DISCON_ALL, crypto_discon, NULL);
         }
+        if (crypto_cross_tb) {
+            path_slots = qemu_plugin_scoreboard_new(sizeof(CryptoTrail));
+            path_fragments = g_ptr_array_new_with_free_func(g_free);
+        }
+        if ((crypto_slots && crypto_batches) || path_slots)
+            qemu_plugin_register_vcpu_discon_cb(id, QEMU_PLUGIN_DISCON_ALL, crypto_discon, NULL);
         crypto_sites = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, crypto_site_free);
         crypto_seen = g_hash_table_new_full(crypto_key_hash, crypto_key_equal, crypto_key_free, NULL);
     }
@@ -6181,7 +6412,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         trace_rings = g_ptr_array_new_with_free_func(g_free);
         trace_slots = qemu_plugin_scoreboard_new(sizeof(TraceSlot));
     }
-    if (trace_slots || map_cursors || filter_slots || thread_state || (crypto_slots && crypto_batches))
+    if (trace_slots || map_cursors || path_slots || filter_slots || thread_state || (crypto_slots && crypto_batches))
         qemu_plugin_register_vcpu_exit_cb(id, vcpu_exit_cb, NULL);
     if (opt_async_write && needs_writer && !opt_fsync_every && queue_bytes_limit) {
         g_atomic_int_set(&writer_running, 1);
@@ -6201,23 +6432,31 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(
         g_string_append_printf(start_msg, ",\"crypto\":true,\"crypto_min\":\"%s\",\"crypto_limit\":%llu,"
                                "\"crypto_compact\":%s", crypto_levels[crypto_minimum],
                                (unsigned long long)crypto_limit, crypto_compact ? "true" : "false");
-        if (crypto_spills) g_string_append(start_msg, ",\"crypto_spills\":true");
+        if (crypto_auto_spills) json_string(start_msg, "crypto_spills", "auto");
+        else g_string_append_printf(start_msg, ",\"crypto_spills\":%s", crypto_spills ? "true" : "false");
+        g_string_append_printf(start_msg, ",\"crypto_site_limit\":%llu",
+                               (unsigned long long)crypto_site_limit);
+        if (crypto_from || crypto_to != UINT64_MAX)
+            g_string_append_printf(start_msg, ",\"crypto_from\":\"0x%llx\",\"crypto_to\":\"0x%llx\"",
+                                   (unsigned long long)crypto_from, (unsigned long long)crypto_to);
+        if (crypto_cross_tb)
+            g_string_append_printf(start_msg, ",\"crypto_cross_tb\":true,\"crypto_window\":%llu,"
+                                   "\"crypto_path_bytes\":%llu", (unsigned long long)crypto_window,
+                                   (unsigned long long)crypto_path_budget);
         if (crypto_module) json_string(start_msg, "crypto_module", crypto_module);
         if (crypto_process) json_string(start_msg, "crypto_process", crypto_process);
         if (filter_slots && crypto_filter_ttl)
             g_string_append_printf(start_msg, ",\"crypto_filter_ttl_us\":%lld",
                                    (long long)MIN(crypto_filter_ttl, peb_cfg.ttl_us));
     }
+    if (dump_limit != DEFAULT_DUMP_LIMIT)
+        g_string_append_printf(start_msg, ",\"dump_limit\":%llu", (unsigned long long)dump_limit);
     if (profiler_enabled) g_string_append(start_msg, ",\"profiler\":true");
-    if (map_enabled)
-        g_string_append_printf(start_msg, ",\"exec_map\":true,\"map_edges\":%s,\"map_modules\":%s,\"map_limit\":%llu,"
-                               "\"map_edge_limit\":%llu,\"map_from\":\"0x%llx\",\"map_to\":\"0x%llx\"",
-                               map_edges ? "true" : "false", map_modules ? "true" : "false",
-                               (unsigned long long)map_limit,
-                               (unsigned long long)map_edge_limit, (unsigned long long)map_from,
-                               (unsigned long long)map_to);
+    if (map_enabled) append_map_options(start_msg);
     g_string_append_c(start_msg, '}');
     log_json_line(start_msg->str);
+    if (map_checkpoint_path && checkpoint_interval_us)
+        checkpoint_thread = g_thread_new("anchor-checkpoint", checkpoint_main, NULL);
     if (control_path) control_thread = g_thread_new("anchor-control", control_main, NULL);
 
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init_cb, NULL);
@@ -6248,9 +6487,10 @@ int main(int argc, char **argv)
         if (crypto_enabled) printf(" crypto=1 crypto_min=%s crypto_limit=%llu crypto_compact=%d",
                                    crypto_levels[crypto_minimum], (unsigned long long)crypto_limit,
                                    (int)crypto_compact);
-        if (crypto_enabled && crypto_spills) printf(" crypto_spills=1");
-        if (map_enabled) printf(" exec_map=1 map_edges=%d map_limit=%llu", (int)map_edges,
-                                (unsigned long long)map_limit);
+        if (crypto_enabled) printf(" crypto_spills=%s", crypto_auto_spills ? "auto" : crypto_spills ? "1" : "0");
+        if (crypto_cross_tb) printf(" crypto_cross_tb=1 crypto_window=%llu", (unsigned long long)crypto_window);
+        if (map_enabled) printf(" exec_map=1 map_edges=%d map_limit=%llu map_inline_limit=%llu", (int)map_edges,
+                                (unsigned long long)map_limit, (unsigned long long)map_inline_limit);
         if (profiler_enabled) printf(" profiler=1");
         putchar('\n');
     }

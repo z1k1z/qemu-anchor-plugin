@@ -194,6 +194,17 @@ input[type=checkbox]{accent-color:var(--active)}.scanStatus{padding:17px 0 12px}
 .vertex[role=button]:hover rect,.vertex[role=button]:focus rect{stroke:var(--mint);fill:var(--hover)}
 .vertex.selected rect{fill:var(--sel);stroke:var(--active);stroke-width:1.5px}
 #network .selected text{fill:var(--active)}#network .selected .netCount{fill:var(--fg)}
+.pageBins{display:grid;grid-template-columns:repeat(64,minmax(0,1fr));align-items:stretch;gap:2px;height:104px;
+ border-top:1px solid var(--line);border-bottom:1px solid var(--edge);
+ background:repeating-linear-gradient(0deg,transparent 0 25px,var(--line) 25px 26px);margin:15px 0 6px}
+.pageBins button,.pageBins span{display:flex;align-items:flex-end;width:100%;min-width:0;height:100%;border:0;
+ background:transparent;padding:0;border-radius:0}.pageBins button:hover{background:var(--hover)}
+.pageBins i{display:block;width:100%;background:var(--map)}.pageBins [aria-pressed=true] i{background:var(--active)}
+.pageBins button:focus-visible{outline:2px solid var(--active)}.pageChart{padding:15px 17px 12px;background:var(--plot)}
+.pageChart .axis{display:flex;justify-content:space-between;font:11px var(--mono);color:var(--dim)}
+.pageChart .mono{font-size:12px}.pageChart h3{margin:0}.pageTable td:last-child,.pageTable th:last-child{text-align:right}
+.pageTable td{padding-block:7px}.findingPath{margin-top:10px;font-size:12px}.findingPath p{line-height:1.75}
+.mapControls select{max-width:min(28vw,360px)}.mapControls{flex-wrap:wrap}
 @media(max-width:1180px){#status{display:none}.metrics{flex-wrap:wrap;gap:12px 20px}
  .asm td,.asm th{padding:7px 10px}#views button{padding:0 12px}}
 @media(max-width:980px){header{padding:0 14px;gap:12px}.brand-sub{display:none}.tabs{gap:12px}
@@ -306,7 +317,7 @@ input[type=checkbox]{accent-color:var(--active)}.scanStatus{padding:17px 0 12px}
 <script id="engine">
 'use strict';
 const tag = '<script type="application/json" data-anchor>';
-const maxImage = 512 * 1024 * 1024;
+const maxImage = 2 * 1024 ** 3;
 const fileName = path => String(path || '').split('/').pop();
 const keyOf = h => [h.host_pid || 0, h.generation || 0, h.anchor, h.hit].join('/');
 const isFinding = h => h.event === 'crypto_match';
@@ -317,6 +328,9 @@ function validFinding(h) {
   const x = h.crypto;
   return !!x && typeof x === 'object' && typeof x.rule_id === 'string' && typeof x.reason === 'string' &&
     typeof x.algorithm === 'string' && typeof x.confidence === 'string' && Object.hasOwn(levels,x.confidence) &&
+    (x.instruction_only == null || typeof x.instruction_only === 'boolean') &&
+    (x.path_blocks == null || (Number.isInteger(x.path_blocks) && x.path_blocks >= 2 && x.path_blocks <= 256 &&
+      Array.isArray(x.tb_path) && x.tb_path.length === x.path_blocks && x.tb_path.every(validAddress))) &&
     Number.isSafeInteger(h.match) && h.match > 0 && Array.isArray(x.evidence) &&
     x.evidence.length >= 1 && x.evidence.length <= 96 && x.evidence.every(v => v &&
       typeof v.rip === 'string' && /^0x[0-9a-f]{1,16}$/i.test(v.rip) && typeof v.disas === 'string' &&
@@ -402,13 +416,76 @@ function pairRuns(a, b) {
   }
   return {pairs, extra: b.rows.filter(h => !used.has(h))};
 }
+const fileRecord = Symbol('file slice'), storedData = Symbol('base64 blob');
+// Endpoints are block numbers, never guest addresses. Keep counts as
+// doubles to cover every exact integer accepted by the JSON reader.
+// A page normally has a single host owner. Forks and legacy, wider IDs
+// are retained exactly without making the common record any larger.
+class EdgeTable {
+  constructor() { this.pages = []; this.length = 0; }
+  push(e) {
+    const i = this.length++, p = i >>> 12, j = i & 4095;
+    let page = this.pages[p];
+    if (!page) {
+      const capacity = p ? 4096 : 64;
+      page = this.pages[p] = {pairs:new Uint32Array(2*capacity),counts:new Float64Array(capacity),
+        owner:e.host_pid,extra:null};
+    } else if (j === page.counts.length) {
+      const pairs = new Uint32Array(8192), counts = new Float64Array(4096);
+      pairs.set(page.pairs); counts.set(page.counts);
+      page.pairs = pairs; page.counts = counts;
+    }
+    page.counts[j] = e.visits;
+    if (e.host_pid !== page.owner || e.src > 0xffffffff || e.dst > 0xffffffff) {
+      (page.extra ??= new Map()).set(j,{src:e.src,dst:e.dst,host_pid:e.host_pid});
+    } else {
+      page.pairs[2*j] = e.src; page.pairs[2*j+1] = e.dst;
+    }
+  }
+  count(i) { return this.pages[i >>> 12].counts[i & 4095]; }
+  at(i, out={}) {
+    const page = this.pages[i >>> 12], j = i & 4095;
+    const extra = page.extra && page.extra.get(j);
+    out.visits = page.counts[j];
+    out.src = extra ? extra.src : page.pairs[2*j];
+    out.dst = extra ? extra.dst : page.pairs[2*j+1];
+    out.host_pid = extra ? extra.host_pid : page.owner;
+    return out;
+  }
+  *[Symbol.iterator]() { for (let i=0; i<this.length; i++) yield this.at(i); }
+}
 class Run {
   constructor() {
+    this.labels = new Map(); this.spaces = new Map();
     this.rows = []; this.files = new Map(); this.parts = new Map(); this.local = new Map();
     this.byHit = new Map(); this.tails = new Map(); this.prev = new Map(); this.next = new Map();
-    this.exits = []; this.start = null; this.bad = 0;
+    this.exits = []; this.start = null; this.checkpoint = null; this.bad = 0;
     this.findings = []; this.related = new Map();
-    this.blocks = []; this.edges = []; this.title = ''; this.marks = new Map();
+    this.blocks = []; this.edges = new EdgeTable(); this.title = ''; this.marks = new Map();
+  }
+  addMap(row, isBlock) {
+    const indexOK = x => Number.isSafeInteger(x) && x >= 0;
+    if (!indexOK(row.visits) || !row.visits ||
+        (isBlock ? !indexOK(row.id) || !validAddress(row.pc) : !indexOK(row.src) || !indexOK(row.dst)) ||
+        (row.host_pid != null && !indexOK(row.host_pid)) || (row.pid != null && !indexOK(row.pid)) ||
+        [row.module,row.rva,row.symbol,row.cr3].some(x => x != null && typeof x !== 'string'))
+      throw Error('Повреждена карта');
+    if (!isBlock) {
+      this.edges.push(row);
+      return;
+    }
+    const intern = text => {
+      if (!text) return text;
+      let saved = this.labels.get(text);
+      if (saved !== undefined) return saved;
+      if (this.labels.size < 8192) this.labels.set(text,text);
+      return text;
+    };
+    const block = {id:row.id,visits:row.visits,pc:row.pc,cr3:intern(row.cr3),
+      module:intern(row.module),rva:row.rva,symbol:intern(row.symbol),host_pid:row.host_pid,pid:row.pid,
+      module_source:row.module_source === 'peb_range' ? 'peb_range' : undefined};
+    if (row.range_source) block.range = intern(peRange(row));
+    this.blocks.push(block);
   }
   add(row) {
     if (!row || typeof row.event !== 'string') throw Error('Нет поля event');
@@ -420,14 +497,23 @@ class Run {
       this.start = row;
     }
     else if (row.event === 'plugin_exit') this.exits.push(row);
-    else if (row.event === 'exec_block' || row.event === 'exec_edge') {
-      const block = row.event === 'exec_block';
-      if (![row.visits,...(block ? [row.id] : [row.src,row.dst])].every(x => Number.isSafeInteger(x) && x >= 0) ||
-          !row.visits || (block && !validAddress(row.pc)) ||
-          [row.module,row.rva,row.symbol,row.cr3].some(x => x != null && typeof x !== 'string'))
-        throw Error('Повреждена карта');
-      (block ? this.blocks : this.edges).push(row);
+    else if (row.event === 'map_checkpoint') this.checkpoint = row;
+    else if (row.event === 'exec_space') {
+      if (!validAddress(row.cr3) || typeof row.process !== 'string' || !Number.isSafeInteger(row.pid) || row.pid <= 0)
+        throw Error('Неверные данные процесса');
+      const prior = this.spaces.get(row.cr3);
+      if (prior && (prior.pid !== row.pid || prior.process !== row.process))
+        throw Error('Неоднозначное имя процесса');
+      this.spaces.set(row.cr3,row);
     }
+    else if (row.event === 'exec_batch') {
+      if (!['exec_block','exec_edge'].includes(row.kind) || !Array.isArray(row.records) ||
+          !row.records.length || row.records.length > 1024 ||
+          row.records.some(r => !r || typeof r !== 'object' || Array.isArray(r) || 'event' in r))
+        throw Error('Повреждён пакет карты');
+      for (const entry of row.records) this.addMap(entry,row.kind === 'exec_block');
+    }
+    else if (row.event === 'exec_block' || row.event === 'exec_edge') this.addMap(row,row.event === 'exec_block');
     else if (row.event === 'history_after') {
       if (!Array.isArray(row.history_after)) throw Error('Нет блоков');
       this.tails.set(keyOf(row), row);
@@ -451,6 +537,7 @@ class Run {
     }
   }
   finish() {
+    this.labels.clear();
     this.rows.sort((a, b) => a.ts - b.ts || (a.anchor ?? -1) - (b.anchor ?? -1) ||
       (a.hit || a.match) - (b.hit || b.match) || (a.watch_event || 0) - (b.watch_event || 0));
     if (this.findings.length && this.byHit.size) {
@@ -486,16 +573,27 @@ class Run {
                                  anchor:h.linked_anchor, hit:h.linked_hit}));
   }
 }
-function runReader(title) {
+function recordJSON(line) {
+  line = line.trim();
+  if (line.startsWith(tag) && line.endsWith('<' + '/script>')) return line.slice(tag.length,-9);
+  return line.startsWith('{"') || /^\{\s+"/.test(line) ? line : '';
+}
+function runReader(title, embedded = false) {
   let run = new Run();
   run.title = title;
   const runs = [];
   const finish = () => {
     if (run.start || run.rows.length || run.blocks.length) runs.push(run.finish());
   };
-  function add(record) {
+  function add(record, source, start, end) {
     try {
-      const row = typeof record === 'string' ? JSON.parse(record) : record;
+      let row = typeof record === 'string' ? JSON.parse(record) : record;
+      if (row.event === 'snapshot_data' && typeof row.data === 'string' && row.data.length <= 262144) {
+        if (source && typeof source.slice === 'function')
+          row = {event:row.event,file:row.file,offset:row.offset,[fileRecord]:source.slice(start,end)};
+        else if (embedded && row.data.length >= 4096 && typeof Blob !== 'undefined')
+          row = {event:row.event,file:row.file,offset:row.offset,[storedData]:new Blob([row.data])};
+      }
       if (row.event === 'run_boundary' || (row.event === 'plugin_start' && run.start)) {
         finish(); run = new Run();
         run.title = row.event === 'run_boundary' ? String(row.name || '').slice(0,200) : title;
@@ -506,9 +604,8 @@ function runReader(title) {
   }
   function write(text) {
     for (const raw of text.split('\n')) {
-      const line = raw.trim();
-      if (line.startsWith(tag) && line.endsWith('<' + '/script>')) add(line.slice(tag.length,-9));
-      else if (line.startsWith('{"') || /^\{\s+"/.test(line)) add(line);
+      const line = recordJSON(raw);
+      if (line) add(line);
     }
   }
   function end(requireData = true) {
@@ -518,8 +615,8 @@ function runReader(title) {
   }
   return {add,write,end};
 }
-function readRuns(records, title = '') {
-  const sink = runReader(title);
+function readRuns(records, title = '', embedded = false) {
+  const sink = runReader(title,embedded);
   for (const record of records) sink.add(record);
   return sink.end(false);
 }
@@ -530,20 +627,39 @@ function parseRuns(text, title = '') {
 }
 async function readFileRuns(file, cancelled) {
   const sink = runReader(file.name), reader = file.stream().getReader(), decoder = new TextDecoder();
-  let remainder = '', tick = Date.now();
+  // Byte offsets survive multibyte UTF-8, BOM, CRLF and split stream chunks.
+  // Keep file slices for payloads, never the entire base64 trace in the heap.
+  const limit = 32*1024*1024;
+  let pieces = [], pending = 0, offset = 0, tick = Date.now();
+  function line(bytes, end) {
+    if (pending + bytes.length > limit) throw Error('Слишком длинная строка');
+    if (pending) {
+      const joined = new Uint8Array(pending + bytes.length);
+      let i = 0;
+      for (const part of pieces) { joined.set(part,i); i += part.length; }
+      joined.set(bytes,i); bytes = joined;
+      pending = 0; pieces = [];
+    }
+    const record = recordJSON(decoder.decode(bytes));
+    if (record) sink.add(record,file,end-bytes.length,end);
+  }
   try {
     for (;;) {
       if (cancelled()) return [];
       const {value,done} = await reader.read();
       if (done) break;
-      remainder += decoder.decode(value,{stream:true});
-      const end = remainder.lastIndexOf('\n')+1;
-      if (end) sink.write(remainder.slice(0,end));
-      remainder = remainder.slice(end);
-      if (remainder.length > 32*1024*1024) throw Error('Слишком длинная строка');
+      let begin = 0;
+      for (let end; (end = value.indexOf(10,begin)) >= 0; begin = end+1)
+        line(value.subarray(begin,end),offset+end);
+      if (begin < value.length) {
+        pending += value.length-begin;
+        if (pending > limit) throw Error('Слишком длинная строка');
+        pieces.push(value.slice(begin));
+      }
+      offset += value.length;
       if (Date.now()-tick > 30) { await new Promise(resolve => setTimeout(resolve,0)); tick = Date.now(); }
     }
-    sink.write(remainder + decoder.decode());
+    if (pending) line(new Uint8Array(0),offset);
     return sink.end();
   } finally { await reader.cancel(); }
 }
@@ -576,10 +692,16 @@ async function payload(run, d) {
     const data = new Uint8Array(n);
     let pos = 0;
     for (const chunk of parts || []) {
-      if (chunk.offset !== pos || typeof chunk.data !== 'string' || chunk.data.length > 262144) {
+      let encoded = chunk.data;
+      if (chunk[fileRecord]) {
+        const part = JSON.parse(recordJSON(await chunk[fileRecord].text()));
+        if (part.event !== 'snapshot_data' || part.file !== name || part.offset !== chunk.offset)
+          throw Error('Изменился исходный файл ' + name);
+        encoded = part.data;
+      } else if (chunk[storedData]) encoded = await chunk[storedData].text();
+      if (chunk.offset !== pos || typeof encoded !== 'string' || encoded.length > 262144)
         throw Error('Неверный фрагмент ' + name);
-      }
-      const raw = atob(chunk.data);
+      const raw = atob(encoded);
       if (!raw.length || pos + raw.length > n) throw Error('Лишние байты в ' + name);
       for (let i = 0; i < raw.length; i++) data[pos++] = raw.charCodeAt(i);
     }
@@ -609,7 +731,8 @@ async function restore(run, d, cached) {
   if (!d || d.dump_error) throw Error(d && d.dump_error || 'Нет дампа');
   const len = d.captured_len, chain = [], visited = new Set();
   let bytes;
-  if (!len || !validSize(len)) throw Error('Неверный размер снимка');
+  const limit = run.start?.dump_limit ?? (512*1024**2);
+  if (!len || !validSize(len) || !validSize(limit) || len > limit) throw Error('Неверный размер снимка');
   for (let p = d; ; ) {
     if (!p) throw Error('Не найдена база снимка');
     if (visited.has(p)) throw Error('Цикл в цепочке снимков');
@@ -649,10 +772,20 @@ async function restore(run, d, cached) {
 
 // Expensive aggregation is performed on demand in the offline reader.
 const validAddress = x => typeof x === 'string' && /^0x[0-9a-f]{1,16}$/i.test(x);
-const addressOrder = (a,b) => a.length - b.length || a.localeCompare(b);
+const addressOrder = (a,b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
 const eventId = h => [h.host_pid || 0,h.ts,h.event,h.generation || 0,h.anchor,h.match || h.hit,h.watch_event,h.rip].join('/');
 const runId = r => [r.start?.ts || r.rows[0]?.ts,r.start?.pid,r.rows.length,r.blocks.length,r.rows.at(-1)?.ts].join('-');
 const spaceKey = h => [h.host_pid || 0,h.cr3 || '0x0'].join('/');
+const mapRoot = h => validAddress(h.cr3) ? '0x'+(BigInt(h.cr3) & 0x7ffffffffffff000n).toString(16) : '0x0';
+const sameProcess = (block,h,root=mapRoot(h)) => (block.host_pid || 0) === (h.host_pid || 0) &&
+  (block.cr3 || '0x0') === root && (!block.pid || !h.pid || block.pid === h.pid);
+function peRange(h) {
+  if (h.range_source !== 'pe_exception' || !h.module || !validAddress(h.rva) ||
+      !validAddress(h.range_start) || !validAddress(h.range_end)) return '';
+  const lo = BigInt(h.range_start), hi = BigInt(h.range_end), addr = BigInt(h.rva);
+  return lo <= addr && addr < hi && hi <= 0x100000000n ?
+    'RVA 0x'+lo.toString(16)+' … 0x'+(hi-1n).toString(16) : '';
+}
 const confidenceOrder = {strong:0,partial:1,exact:2,hint:3};
 function familySummary(rows) {
   const rules = new Set(), widths = new Set();
@@ -667,14 +800,15 @@ function familySummary(rows) {
         widths.add(({x:128,y:256,z:512})[m[1].toLowerCase()]);
     }
   }
-  const first = rows.find(h => h.crypto.confidence === best) || rows[0];
+  const isolated = rows.every(h => h.crypto.instruction_only);
+  const first = rows.find(h => h.crypto.confidence === best && !h.crypto.instruction_only) || rows[0];
   const algorithm = first.crypto.algorithm;
-  const detail = patterns ? first.crypto.reason : instructions ?
+  const detail = isolated || patterns ? first.crypto.reason : instructions ?
     (algorithm === 'AES' ? 'Инструкции AES встречаются и в других реализациях, включая SM4. Алгоритм функции не установлен.' :
       'Совпали аппаратные инструкции. Семейство всей функции по ним не установлено.') :
     'Общая операция встречается и в обычном коде. Для вывода о семействе данных недостаточно.';
   return {algorithm,first,rows,rules:[...rules],widths:[...widths].sort((a,b) => a-b),
-    patterns,instructions,best,detail,verdict:patterns ? levels[best] : instructions ? 'Только ISA' : 'Общая операция'};
+    patterns,instructions,best,detail,isolated,verdict:isolated ? 'Отдельная операция' : patterns ? levels[best] : instructions ? 'Только ISA' : 'Общая операция'};
 }
 function groupFindings(rows) {
   const groups = new Map();
@@ -688,9 +822,11 @@ function groupFindings(rows) {
     const addr = validAddress(h.rva) ? h.rva : h.rip;
     // Without symbols, group by a labelled address range, never invent a function.
     const region = '0x' + (BigInt(addr) & ~255n).toString(16);
-    const name = h.symbol || (h.rva ? 'RVA ' : '') + region + ' … +ff';
-    const fnKey = JSON.stringify([h.symbol || null,h.symbol ? h.symbol_start : region]);
-    if (!group.functions.has(fnKey)) group.functions.set(fnKey,{name,known:!!h.symbol,first:h,families:new Map(),count:0});
+    const range = !h.symbol && peRange(h);
+    const name = h.symbol || range || (h.rva ? 'RVA ' : '') + region + ' … +ff';
+    const fnKey = JSON.stringify([h.symbol || null,h.symbol ? h.symbol_start : range || region]);
+    const source = h.symbol ? 'Символ' : range ? 'Диапазон PE · .pdata' : 'Участок 256 Б';
+    if (!group.functions.has(fnKey)) group.functions.set(fnKey,{name,known:!!h.symbol,source,first:h,families:new Map(),count:0});
     const fn = group.functions.get(fnKey);
     fn.count++;
     const family = h.crypto.algorithm;
@@ -730,8 +866,39 @@ function compareMatrix(runs) {
 // Compare recorded counts only. Missing collection is distinct from a
 // recorded run with no visit. An address inside a named image is an RVA.
 const peakRecord = Symbol('peak');
+// Full maps normally arrive in ID order, from one QEMU process. Filtered
+// or forked traces can have holes and multiple independent ID spaces.
+function blockIndex(blocks) {
+  const owner = blocks[0]?.host_pid || 0;
+  let dense = true, direct = true, highest = 0;
+  for (let i=0; i<blocks.length; i++) {
+    const b = blocks[i];
+    if ((b.host_pid || 0) !== owner || b.id >= blocks.length*2) { dense = false; break; }
+    if (b.id !== i) direct = false;
+    highest = Math.max(highest,b.id);
+  }
+  if (dense && direct) return (b,k) => (b.host_pid || 0) === owner ? k : -1;
+  if (dense) {
+    const lookup = new Uint32Array(highest+1);
+    for (let i=0; i<blocks.length; i++) lookup[blocks[i].id] = i+1;
+    return (b,k) => (b.host_pid || 0) === owner ? lookup[k]-1 : -1;
+  }
+  const lookup = new Map();
+  for (let i=0; i<blocks.length; i++) lookup.set(blockKey(blocks[i]),i);
+  return (b,k) => lookup.get((b.host_pid || 0)+'/'+k);
+}
 function mapMatrix(runs, transitions) {
   const index = new Map(), places = new Map(), recorded = [], incomplete = [], ranges = [];
+  // Positive numbers refer to packed edges. Materialize only visible
+  // rows and collisions where multiple addresses share a module + RVA.
+  const cell = (row,i) => {
+    const entry = row.items[i];
+    return typeof entry === 'number' ? runs[i].edges.at(entry-1) : entry;
+  };
+  const visits = (row,i) => {
+    const entry = row.items[i];
+    return typeof entry === 'number' ? runs[i].edges.count(entry-1) : entry?.visits || 0;
+  };
   // Intern module-relative locations once per block. Most edge keys then
   // fit exactly in a JS number without allocating a pair of address strings.
   const pairKey = (a,b) => a < 2**26 && b < 2**26 ? a * 2**26 + b : a+'/'+b;
@@ -739,7 +906,7 @@ function mapMatrix(runs, transitions) {
     b.module.toLowerCase()+'+'+b.rva.toLowerCase() : (b.cr3 && b.cr3 !== '0x0' ? b.cr3+'/' : '')+b.pc;
   for (const [i,run] of runs.entries()) {
     const edges = run.edges, blocks = run.blocks;
-    const complete = run.exits.length && !run.bad && !run.exits.some(x =>
+    const complete = !run.start?.map_selection && !run.start?.map_snapshot && !run.checkpoint && run.exits.length && !run.bad && !run.exits.some(x =>
       x.map_missed || (transitions && x.map_edges_missed));
     recorded[i] = !!(transitions ? (edges.length || run.start?.map_edges) : (blocks.length || run.start?.exec_map));
     incomplete[i] = recorded[i] && !complete;
@@ -747,34 +914,35 @@ function mapMatrix(runs, transitions) {
     if (validAddress(lo) && validAddress(hi) && (BigInt(lo) || BigInt(hi) < 0xffffffffffffffffn))
       ranges[i] = [BigInt(lo),BigInt(hi)];
     if (!recorded[i]) continue;
-    const owner = blocks[0]?.host_pid;
-    const id = (h,n) => h.host_pid === owner ? n : (h.host_pid || 0)+'/'+n;
-    const byId = transitions ? new Map() : null;
-    if (transitions) for (const b of blocks) {
-      const addr = address(b);
-      if (!places.has(addr)) places.set(addr,places.size);
-      byId.set(id(b,b.id),{block:b,place:places.get(addr)});
+    const findBlock = transitions ? blockIndex(blocks) : null;
+    const locations = transitions ? new Uint32Array(blocks.length) : null;
+    if (transitions) for (let k=0; k<blocks.length; k++) {
+      const addr = address(blocks[k]);
+      let place = places.get(addr);
+      if (place === undefined) { place = places.size; places.set(addr,place); }
+      locations[k] = place;
     }
-    for (const h of transitions ? edges : blocks) {
+    const packed = transitions && edges instanceof EdgeTable, scratch = {};
+    const entries = transitions ? edges : blocks;
+    for (let j=0; j<entries.length; j++) {
+      const h = packed ? entries.at(j,scratch) : entries[j];
       let from = h, to = null, key;
       if (transitions) {
-        const a = byId.get(id(h,h.src)), b = byId.get(id(h,h.dst));
-        if (!a || !b || a.block.cr3 !== b.block.cr3) { incomplete[i] = true; continue; }
-        from = a.block; to = b.block;
-        key = pairKey(a.place,b.place);
+        const a = findBlock(h,h.src), b = findBlock(h,h.dst);
+        from = blocks[a]; to = blocks[b];
+        if (!from || !to || from.cr3 !== to.cr3) { incomplete[i] = true; continue; }
+        key = pairKey(locations[a],locations[b]);
       } else key = address(from);
       let row = index.get(key);
       if (!row) {
         row = {first:from,to,items:new Array(runs.length),different:false,spread:0};
         index.set(key,row);
       }
-      // A single observation can be referenced directly. Only allocate a
-      // separate total for multiple mappings of the same relative location.
-      const prior = row.items[i];
-      if (!prior) row.items[i] = h;
+      if (!row.items[i]) row.items[i] = packed ? j+1 : h;
       else {
-        const peak = prior[peakRecord] || prior;
-        row.items[i] = {visits:prior.visits+h.visits,[peakRecord]:h.visits > peak.visits ? h : peak};
+        const prior = cell(row,i), peak = prior[peakRecord] || prior;
+        row.items[i] = {visits:prior.visits+h.visits,
+          [peakRecord]:h.visits > peak.visits ? (packed ? edges.at(j) : h) : peak};
       }
     }
   }
@@ -793,48 +961,118 @@ function mapMatrix(runs, transitions) {
     let lo = Infinity, hi = 0;
     for (let i=0; i<runs.length; i++) {
       if (!recorded[i] || unknown(row,i)) continue;
-      const count = row.items[i]?.visits || 0;
+      const count = visits(row,i);
       lo = Math.min(lo,count); hi = Math.max(hi,count);
     }
     row.spread = hi-lo;
     row.different = row.spread !== 0;
   }
   rows.sort((a,b) => b.spread-a.spread || addressOrder(a.first.pc,b.first.pc));
-  return {rows,recorded,incomplete,unknown,ranged:ranges.some(Boolean)};
+  return {rows,recorded,incomplete,unknown,cell,visits,ranged:ranges.some(Boolean)};
 }
+const blockKey = n => n.key ?? ((n.host_pid || 0)+'/'+n.id);
+function blockGraph(run) {
+  // Keep the original blocks and edges. Four typed index lists replace
+  // two adjacency arrays per block plus a second object per transition.
+  const blocks = run.blocks, links = run.edges;
+  const nodes = blocks.slice().sort((a,b) => b.visits-a.visits || addressOrder(a.pc,b.pc));
+  if (!links.length) return {nodes,edgeCount:0,source:'blocks'};
+  const index = blockIndex(blocks);
+  const headIn = new Uint32Array(blocks.length), headOut = new Uint32Array(blocks.length);
+  const nextIn = new Uint32Array(links.length), nextOut = new Uint32Array(links.length);
+  let edgeCount = 0;
+  const scratch = {};
+  for (let i=0; i<links.length; i++) {
+    const e = links.at(i,scratch), u = index(e,e.src), v = index(e,e.dst);
+    if (!blocks[u] || !blocks[v] || blocks[u].cr3 !== blocks[v].cr3) continue;
+    nextIn[i] = headIn[v]; headIn[v] = i+1;
+    nextOut[i] = headOut[u]; headOut[u] = i+1;
+    edgeCount++;
+  }
+  function neighbors(node) {
+    const n = index(node,node.id);
+    const get = (head,next) => {
+      const result = [];
+      for (let j=head[n]; j; j=next[j-1]) {
+        const e = links.at(j-1,scratch);
+        result.push({src:blocks[index(e,e.src)],dst:blocks[index(e,e.dst)],visits:e.visits});
+      }
+      return result.sort((a,b) => b.visits-a.visits);
+    };
+    return {incoming:get(headIn,nextIn),outgoing:get(headOut,nextOut)};
+  }
+  return {nodes,edgeCount,neighbors,source:'blocks'};
+}
+const locationOrder = (a,b) => (a.host_pid || 0)-(b.host_pid || 0) ||
+  (a.cr3 === b.cr3 ? 0 : addressOrder(a.cr3 || '0x0',b.cr3 || '0x0')) ||
+  addressOrder(a.pc,b.pc) || (a.id || 0)-(b.id || 0);
+function locationIndex(ordered, block) {
+  let lo = 0, hi = ordered.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo+hi)/2);
+    if (locationOrder(ordered[mid],block) < 0) lo = mid+1;
+    else hi = mid;
+  }
+  while (lo < ordered.length && !locationOrder(ordered[lo],block)) {
+    if (ordered[lo] === block) return lo;
+    lo++;
+  }
+  return -1;
+}
+// Reuse these summaries until the filter or the cell size changes.
+function heatCells(ordered, perCell) {
+  const cells = [];
+  for (let start=0; start<ordered.length; start+=perCell) {
+    const end = Math.min(ordered.length,start+perCell);
+    let hottest = ordered[start];
+    for (let k=start+1; k<end; k++) if (ordered[k].visits > hottest.visits) hottest = ordered[k];
+    cells.push({hottest,first:ordered[start],last:ordered[end-1]});
+  }
+  return cells;
+}
+// Group only by address. Adjacency in this list implies no transition.
+function blockPage(ordered, current) {
+  const pos = locationIndex(ordered,current);
+  const base = BigInt(current.pc) & ~4095n;
+  const contains = n => n && n.cr3 === current.cr3 && n.host_pid === current.host_pid &&
+    (BigInt(n.pc) & ~4095n) === base;
+  let start = pos, end = pos+1;
+  while (start && contains(ordered[start-1])) start--;
+  while (end < ordered.length && contains(ordered[end])) end++;
+  const bins = Array.from({length:64},() => ({visits:0,peak:null}));
+  let total = 0;
+  for (let i=start; i<end; i++) {
+    const n = ordered[i], group = bins[Number(BigInt(n.pc)-base) >> 6];
+    group.visits += n.visits; total += n.visits;
+    if (!group.peak || group.peak.visits < n.visits) group.peak = n;
+  }
+  const first = Math.max(start,Math.min(end-7,pos-3));
+  return {base,bins,total,count:end-start,near:ordered.slice(first,Math.min(end,first+7))};
+}
+
 function executionGraph(run) {
+  if (run.blocks.length || run.start?.exec_map) return blockGraph(run);
   const nodes = new Map(), edges = new Map();
-  const add = (key,h,count) => {
-    if (!nodes.has(key)) nodes.set(key,{key,pc:h.pc,module:h.module,symbol:h.symbol,rva:h.rva,
-      host_pid:h.host_pid,cr3:h.cr3,visits:0,incoming:[],outgoing:[]});
-    const node = nodes.get(key);
-    node.visits += count;
-    return node;
-  };
-  const connect = (u,v,count) => {
-    if (!u || !v || spaceKey(u) !== spaceKey(v)) return;
-    const key = u.key+'>'+v.key;
-    if (!edges.has(key)) {
-      const edge = {src:u,dst:v,visits:0};
-      u.outgoing.push(edge); v.incoming.push(edge); edges.set(key,edge);
-    }
-    edges.get(key).visits += count;
-  };
-  const source = run.blocks.length || run.start?.exec_map ? 'blocks' : 'history';
-  if (source === 'blocks') {
-    const id = (h,n) => (h.host_pid || 0) + '/' + n;
-    for (const h of run.blocks) add(id(h,h.id),h,h.visits);
-    for (const h of run.edges) connect(nodes.get(id(h,h.src)),nodes.get(id(h,h.dst)),h.visits);
-  } else {
-    for (const h of run.rows) {
-      // Overlapping history windows are samples. Never join separate requests.
-      for (const path of [h.history,run.tails.get(keyOf(h))?.history_after]) {
-        let last;
-        for (const b of path || []) {
-          if (!b || !validAddress(b.pc)) { last = null; continue; }
-          const node = add(spaceKey(h)+'/'+b.pc,{...b,host_pid:h.host_pid,cr3:h.cr3},1);
-          connect(last,node,1); last = node;
+  for (const h of run.rows) {
+    // Overlapping history windows are samples. Never join separate requests.
+    for (const path of [h.history,run.tails.get(keyOf(h))?.history_after]) {
+      let last;
+      for (const b of path || []) {
+        if (!b || !validAddress(b.pc)) { last = null; continue; }
+        const key = spaceKey(h)+'/'+b.pc;
+        if (!nodes.has(key)) nodes.set(key,{key,pc:b.pc,module:b.module,symbol:b.symbol,rva:b.rva,
+          host_pid:h.host_pid,cr3:h.cr3,visits:0,incoming:[],outgoing:[]});
+        const node = nodes.get(key);
+        node.visits++;
+        if (last) {
+          const pair = last.key+'>'+key;
+          if (!edges.has(pair)) {
+            const edge = {src:last,dst:node,visits:0};
+            last.outgoing.push(edge); node.incoming.push(edge); edges.set(pair,edge);
+          }
+          edges.get(pair).visits++;
         }
+        last = node;
       }
     }
   }
@@ -844,7 +1082,7 @@ function executionGraph(run) {
     node.outgoing.sort((a,b) => b.visits-a.visits);
   }
   list.sort((a,b) => b.visits-a.visits || addressOrder(a.pc,b.pc));
-  return {nodes:list,edges:[...edges.values()],source};
+  return {nodes:list,edgeCount:edges.size,neighbors:node => node,source:'history'};
 }
 function* memoryPairs(run, rows, others) {
   if (others.length) {
@@ -1059,7 +1297,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function* embedded() {
     for (const s of document.querySelectorAll('script[data-anchor]')) { yield s.textContent; s.remove(); }
   }
-  const runs = readRuns(embedded()).map(initRun);
+  const runs = readRuns(embedded(),'',true).map(initRun);
   let active = runs[0] || new Run().finish(), second = runs[1] || null, comparison, selected, matched, filtered = [], page = 0;
   let tab = '', stream = '', rendering = 0, importId = 0, view = 'events', pageToken = 0;
   let timeRange = null, onlyMarks = false, focusOffset = null, manualReference = null, mapSelection;
@@ -1292,10 +1530,22 @@ document.addEventListener('DOMContentLoaded', () => {
     const warnings = [];
     if (bad) warnings.push('Не удалось прочитать записей ' + bad + '.');
     if (active.exits.some(x => x.crypto_limit_reached)) warnings.push('Достигнут лимит находок crypto_limit.');
+    if (active.exits.some(x => x.crypto_path_overflow))
+      warnings.push('Достигнут бюджет crypto_path_bytes. Новые блоки проверялись только по отдельности.');
+    if (active.exits.some(x => x.crypto_path_undecoded))
+      warnings.push('Не удалось декодировать часть путей. Такие цепочки исключены из проверки.');
     if (active.exits.some(x => x.crypto_site_overflow)) warnings.push('Часть кода не проверена из-за лимита мест наблюдения.');
-    if (active.start?.exec_map && !active.exits.length)
-      warnings.push('В журнале нет plugin_exit. Карта публикуется при штатном завершении QEMU.');
-    if (active.exits.some(x => x.map_missed || x.map_edges_missed))
+    if (active.start?.map_selection)
+      warnings.push(active.start.map_selection.omit ? 'Карта исключена при экспорте.' :
+        'Карта отфильтрована при экспорте. В профиле показаны счётчики всего запуска.');
+    if (active.start?.map_snapshot || active.checkpoint)
+      warnings.push('Промежуточная карта. Счётчики менялись во время записи. Отсутствие блока не означает ноль посещений.');
+    else if (active.start?.exec_map && !active.exits.length)
+      warnings.push('Карта не записана до конца. Открой последний файл map_checkpoint, если сохранение было включено.');
+    if (active.exits.some(x => x.map_checkpoint_errors))
+      warnings.push('Не удалось записать часть промежуточных карт.');
+    if (active.exits.some(x => x.map_missed || x.map_edges_missed) ||
+        active.checkpoint?.map_missed || active.checkpoint?.map_edges_missed)
       warnings.push('Карта неполная. Пропущены блоки или переходы. Проверь map_limit и map_edge_limit.');
     info(warnings.join(' '));
     clear(preferred);
@@ -1422,12 +1672,38 @@ document.addEventListener('DOMContentLoaded', () => {
       bar.append(el('code','rule',c.rule_id), el('span','grade',levels[c.confidence]));
       panel.append(bar,el('p','',c.reason));
       if (c.stack_flow) panel.append(el('p','dim','Связь между операциями прослежена через локальную ячейку стека. Содержимое стека для этого не читалось.'));
-      if (c.confidence === 'exact') panel.append(el('p','dim',familySummary([h]).detail));
+      if (c.instruction_only) bar.append(el('span','grade','Отдельная операция'));
+      else if (c.confidence === 'exact') panel.append(el('p','dim',familySummary([h]).detail));
+      if (c.path_blocks) {
+        const path = el('details','findingPath');
+        const route = el('p','mono',c.tb_path.join(' → '));
+        path.append(el('summary','','Путь выполнения · блоков QEMU '+fmt(c.path_blocks)),route);
+        path.ontoggle = () => {
+          if (!path.open || !active.blocks.length || route.childElementCount) return;
+          const root = mapRoot(h), pcs = new Set(c.tb_path), found = new Map();
+          for (const n of active.blocks) {
+            if (pcs.has(n.pc) && sameProcess(n,h,root))
+              found.set(n.pc,n);
+            if (found.size === pcs.size) break;
+          }
+          route.replaceChildren();
+          for (const [i,addr] of c.tb_path.entries()) {
+            if (i) route.append(' → ');
+            const node = found.get(addr);
+            if (!node) { route.append(addr); continue; }
+            const link = button(addr,() => { mapSelection = node; showView('map'); },'link mono');
+            link.title = 'Открыть на карте · ×'+fmt(node.visits);
+            route.append(link);
+          }
+        };
+        panel.append(path);
+      }
     }
     const fields = [h.process, c && pc(h), h.module && h.rip, !c && h.disas, h.symbol, 'CPU ' + h.vcpu,
       h.pid && 'PID ' + h.pid, h.tid && 'TID ' + h.tid, h.host_pid && 'QEMU ' + h.host_pid,
       h.onchange && 'onchange ' + (h.previous_value ? h.previous_value + ' → ' : '') + h.onchange,
       h.watch_error, h.link_error];
+    if (!h.symbol && peRange(h)) fields.push('.pdata · '+peRange(h));
     if (!h.access && h.watch_va) fields.push('watch ' + h.watch_va + ' · ' + fmt(h.watch_len) + ' Б');
     for (const f of fields) if (f) $('meta').append(el('span','mono',f));
     if (pair) $('links').append(el('span', pair.changes.length ? 'warn' : 'mint',
@@ -1752,7 +2028,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   function renderGroups() {
     const tree = groupFindings(filtered);
-    heading('Сводка совпадений',scopeLabel()+'  ·  Сгруппировано по адресному пространству, модулю и функции. Без символов показаны участки по 256 байт.');
+    heading('Сводка совпадений',scopeLabel()+'  ·  Сгруппировано по адресному пространству, модулю и функции. При отсутствии символов используются диапазоны PE или участки по 256 байт.');
     if (!tree.length) {
       empty(active.findings.length ? 'В текущем фильтре нет совпадений. Сбрось фильтры в ленте.' :
         'Для поиска инструкций включи crypto=1 в секции [global].');
@@ -1769,7 +2045,7 @@ document.addEventListener('DOMContentLoaded', () => {
       current?.removeAttribute('aria-current'); b.setAttribute('aria-current','true'); current = b;
       right.replaceChildren();
       const eyebrow = el('div','dim mono');
-      eyebrow.textContent = m.module+'   /   '+(f.known ? 'Символ' : 'Диапазон')+'   /   '+fmt(f.count)+' совп.';
+      eyebrow.textContent = m.module+'   /   '+f.source+'   /   '+fmt(f.count)+' совп.';
       right.append(eyebrow,el('h2','mono',f.name));
       const label = el('div','row summaryLine');
       label.append(el('span','dim','Первое событие'),button(pc(f.first),() => goTo(f.first),'link'));
@@ -1892,10 +2168,10 @@ document.addEventListener('DOMContentLoaded', () => {
           name.append(el('div','',where(row.first)));
           if (row.to) name.append(el('small','mono dim','→ '+where(row.to)));
           return [name,...order.map((run,i) => {
-            const cell = row.items[i];
+            const cell = maps.cell(row,i);
             if (!maps.recorded[i]) return el('span','dim','Не записано');
             if (maps.unknown(row,i)) return el('span','dim','?');
-            const diff = (cell?.visits || 0) - (row.items[0]?.visits || 0);
+            const diff = (cell?.visits || 0) - maps.visits(row,0);
             const delta = i && maps.recorded[0] && !maps.unknown(row,0) && !maps.incomplete[0] && !maps.incomplete[i] && diff ?
               '  ('+(diff > 0 ? '+' : '−')+fmt(Math.abs(diff))+')' : '';
             if (!cell) return el('span','dim','0'+delta);
@@ -1924,6 +2200,18 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   function renderProfile() {
     heading('Профиль запуска','Замеры включают вложенные вызовы. Время разных потоков может пересекаться. RSS относится ко всему процессу QEMU.');
+    if (active.checkpoint) {
+      const c = active.checkpoint;
+      const panel = el('section','profile');
+      panel.append(el('h3','','Промежуточная карта № '+fmt(c.sequence)),
+        el('p','dim','Сохранены счётчики карты. Время этапов и статистика якорей появятся в итоговом журнале.'));
+      const table = tableBlock(panel,['Показатель','Значение']);
+      for (const [k,v] of [['Время сохранения',new Date(c.ts/1000).toLocaleString('ru-RU')],
+        ['Блоков в файле',fmt(active.blocks.length)],['Переходов в файле',fmt(active.edges.length)],
+        ['Пропущено входов',fmt(c.map_missed)],['Пропущено переходов',fmt(c.map_edges_missed)]])
+        addCells(table,[k,v]);
+      $('workspace').append(panel); return;
+    }
     if (!active.exits.length) { empty('Нет записи plugin_exit. Для статистики нужен штатно завершённый запуск.'); return; }
     const names = {translate:'Трансляция блоков',crypto_scan:'Разбор инструкций',context:'Контекст процесса',crypto_filter:'Фильтр совпадений',
       capture:'Чтение памяти',process_dump:'Подготовка снимка',write_snapshot:'Запись на диск',output:'JSONL и HTML',exec_map:'Карта · вызовы'};
@@ -1946,6 +2234,23 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       metric('Обходы PEB',fmt(exit.peb_walks || 0)); metric('Пик очереди',fmt(exit.queue_peak_bytes || 0)+' Б');
       section.append(stats);
+      const counters = [
+        ['map_slots','Блоков в индексе'],['map_missed','Пропущено входов'],
+        ['map_edges','Связей в индексе'],['map_edges_missed','Пропущено переходов'],
+        ['map_recovered','Имена уточнены по PEB'],['map_unknown','Без имени модуля'],
+        ['map_checkpoints','Сохранено промежуточных карт'],['map_checkpoint_errors','Ошибок сохранения'],
+        ['crypto_matches','Уникальных совпадений'],['crypto_site_overflow','Отказов по лимиту мест'],
+        ['crypto_path_matches','Совпадений между блоками'],['crypto_path_scans','Проверено путей'],
+        ['crypto_path_cached','Попаданий в кеш путей'],['crypto_path_used','Хранилище путей, Б'],
+        ['crypto_path_peak','Пик хранилища путей, Б'],['crypto_path_cache_peak','Пик кеша путей на одном vCPU, Б'],
+        ['crypto_path_overflow','Блоков сверх бюджета путей'],['crypto_path_undecoded','Путей без декодирования']
+      ].filter(([key]) => Number.isFinite(exit[key]) && (key !== 'crypto_path_cached' || prof));
+      if (counters.length) {
+        const more = el('details'); more.append(el('summary','','Покрытие и ограничения'));
+        const table = tableBlock(more,['Показатель','Значение']);
+        for (const [key,label] of counters) addCells(table,[label,fmt(exit[key])]);
+        section.append(more);
+      }
       if (prof?.stages) {
         const stages = Object.entries(prof.stages).filter(([,v]) => v?.calls > 0 && v.ns >= 0);
         const max = stages.reduce((s,[,v]) => Math.max(s,v.ns),1);
@@ -1955,7 +2260,11 @@ document.addEventListener('DOMContentLoaded', () => {
           fill.style.width = 100*v.ns/max+'%'; bar.append(fill);
           addCells(body,[names[k] || k,fmt(v.calls),elapsed(v.ns/1000),fmt(Math.round(v.ns/v.calls))+' нс',bar]);
         }
-        if (active.start?.exec_map && !active.start.map_edges && exit.host_pid)
+        if (active.start?.map_inline_slots)
+          section.append(el('p','dim','Встроенных счётчиков QEMU на vCPU · '+fmt(active.start.map_inline_slots)+
+            '. Они не создают отдельных вызовов для замера. Для следующих адресов используется обработчик.'));
+        else if (active.start?.exec_map && !active.start.map_edges && active.start.map_inline_slots == null &&
+            active.start.map_interval_us == null && exit.host_pid)
           section.append(el('p','dim','Карта использует встроенные счётчики QEMU. У них нет отдельных вызовов для замера.'));
       } else section.append(el('p','dim','Чтобы видеть время этапов, включи profiler=1 в [global].'));
       if (exit.anchors?.length) {
@@ -1969,7 +2278,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderMap() {
     const run = active;
     const graph = run.graph || (run.graph = executionGraph(run));
-    const {nodes,edges,source} = graph;
+    const {nodes,edgeCount,source} = graph;
     const total = nodes.reduce((sum,n) => sum+n.visits,0);
     const title = heading('Карта выполнения',source === 'blocks' ?
       'Показаны входы в блоки QEMU. Участки упорядочены по адресу, яркость соответствует частоте.' :
@@ -1979,14 +2288,27 @@ document.addEventListener('DOMContentLoaded', () => {
         'Добавь exec_map=1 в [global]. Для графа переходов дополнительно включи map_edges=1.');
       return;
     }
-    title.append(el('span','mono dim push','Блоков '+fmt(nodes.length)+'  ·  входов '+fmt(total)+'  ·  связей '+fmt(edges.length)));
+    title.append(el('span','mono dim push','Блоков '+fmt(nodes.length)+'  ·  входов '+fmt(total)+'  ·  связей '+fmt(edgeCount)));
     const controls = el('div','row mapControls'), mod = el('select'), query = el('input'), summary = el('span','push mono dim');
     mod.setAttribute('aria-label','Модуль на карте'); mod.id = 'mapModule';
     mod.add(new Option('Все модули',''));
-    const modules = new Set(nodes.map(n => n.module || 'Без модуля'));
-    for (const name of modules) mod.add(new Option(name,name));
-    query.type = 'search'; query.id = 'mapSearch'; query.placeholder = 'Адрес, функция, CR3…';
+    const modules = new Map();
+    for (const n of nodes) {
+      const name = n.module || 'Без модуля', key = name.toLowerCase();
+      if (!modules.has(key)) modules.set(key,name);
+    }
+    for (const name of [...modules.values()].sort((a,b) => a.localeCompare(b))) mod.add(new Option(name,name));
+    const process = el('select'); process.id = 'mapProcess';
+    process.setAttribute('aria-label','Процесс на карте'); process.add(new Option('Все процессы',''));
+    for (const p of [...run.spaces.values()].sort((a,b) => a.process.localeCompare(b.process) || a.pid-b.pid))
+      process.add(new Option(p.process+' · '+p.pid,p.cr3));
+    const processName = n => {
+      const info = run.spaces.get(n.cr3);
+      return info && info.pid === n.pid ? info.process : '';
+    };
+    query.type = 'search'; query.id = 'mapSearch'; query.placeholder = 'Адрес, функция, PID, CR3…';
     query.setAttribute('aria-label','Поиск блока');
+    if (run.spaces.size) controls.append(process);
     controls.append(mod,query,summary);
     const heatBox = el('div','box heatBox'), heat = el('canvas'), hover = el('span','mono'), caption = el('div','row');
     heat.id = 'heat'; heat.setAttribute('aria-label','Тепловая карта блоков по возрастанию адреса');
@@ -1999,16 +2321,17 @@ document.addEventListener('DOMContentLoaded', () => {
     const panels = el('div','mapGrid'), left = el('div','mapList'), right = el('div','connections');
     panels.append(left,right);
     $('workspace').append(controls,heatBox,panels);
-    let shown, ordered, cells, position;
-    let current = nodes.find(n => n === mapSelection || n.key === mapSelection) || nodes[0];
+    let shown, ordered, cells, cellSize, position;
+    let current = (mapSelection && nodes.find(n => n === mapSelection ||
+      (typeof mapSelection === 'string' && blockKey(n) === mapSelection))) || nodes[0];
     let vertical;
     const short = n => n.symbol || (n.module && n.rva ? n.module+'+'+n.rva : n.pc);
     const describe = n => [n.pc,n.module && n.rva ? pc(n) : '',n.symbol,'×'+fmt(n.visits)].filter(Boolean).join('   ·   ');
     function choose(n) {
       current = mapSelection = n;
-      if (!shown.includes(n)) { mod.value = ''; query.value = ''; rebuild(); return; }
+      if (locationIndex(ordered,n) < 0) { mod.value = process.value = query.value = ''; rebuild(); return; }
       for (const link of left.querySelectorAll('button[data-block]'))
-        link.setAttribute('aria-current',String(link.dataset.block === n.key));
+        link.setAttribute('aria-current',String(link.dataset.block === blockKey(n)));
       drawHeat(); drawNetwork();
     }
     function drawHeat() {
@@ -2025,11 +2348,14 @@ document.addEventListener('DOMContentLoaded', () => {
       const widthCell = width/columns;
       const ink = colors('ink'), fg = colors('fg');
       ctx.font = '12px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      cells = [];
+      if (!cells || cellSize !== perCell) {
+        cellSize = perCell;
+        cells = heatCells(ordered,perCell);
+      }
+      const selectedCell = Math.floor(locationIndex(ordered,current)/perCell);
       for (let i=0; i<length; i++) {
-        const members = ordered.slice(i*perCell,(i+1)*perCell);
-        const hottest = members.reduce((a,b) => a.visits >= b.visits ? a : b);
-        const chosen = members.includes(current), x = (i%columns)*widthCell, y = Math.floor(i/columns)*step;
+        const {hottest} = cells[i];
+        const chosen = i === selectedCell, x = (i%columns)*widthCell, y = Math.floor(i/columns)*step;
         ctx.fillStyle = chosen ? highlight : color;
         ctx.globalAlpha = chosen ? 1 : .16+.84*Math.log1p(hottest.visits)/peak;
         ctx.fillRect(x,y,Math.max(1,widthCell-1),step-1);
@@ -2041,7 +2367,6 @@ document.addEventListener('DOMContentLoaded', () => {
           const label = ctx.measureText(text).width + 16 <= widthCell ? text : '×'+fmt(hottest.visits);
           if (ctx.measureText(label).width+8 <= widthCell) ctx.fillText(label,x+widthCell/2,step/2);
         }
-        cells.push({hottest,first:members[0],last:members.at(-1)});
       }
       position = e => {
         const r = heat.getBoundingClientRect();
@@ -2063,25 +2388,59 @@ document.addEventListener('DOMContentLoaded', () => {
       if (shown.length && vertical !== (right.clientWidth < 650)) drawNetwork();
     });
     observer.observe(heatBox);
+    function drawPage() {
+      const {base,bins,total,count,near} = blockPage(ordered,current);
+      const chart = el('div','box pageChart'), heading = el('div','row'), bars = el('div','pageBins');
+      heading.append(el('h3','','Страница 4 КиБ'),el('span','mono dim','0x'+base.toString(16)),
+        el('span','mono push',fmt(count)+' блок.  ·  '+fmt(total)+' входов'));
+      const peak = Math.log1p(Math.max(...bins.map(b => b.visits)));
+      const selected = Number(BigInt(current.pc)-base) >> 6;
+      for (const [i,b] of bins.entries()) {
+        if (!b.peak) { bars.append(el('span')); continue; }
+        const col = button('',() => choose(b.peak),'');
+        col.title = '+0x'+(i*64).toString(16)+' … +0x'+(i*64+63).toString(16)+'  ·  '+fmt(b.visits)+' входов';
+        col.setAttribute('aria-label',col.title); col.setAttribute('aria-pressed',String(i === selected));
+        const bar = el('i'); bar.style.height = Math.max(3,Math.log1p(b.visits)/peak*100)+'%';
+        col.append(bar); bars.append(col);
+      }
+      const axis = el('div','axis');
+      for (const mark of ['+000','+400','+800','+c00','+fff']) axis.append(el('span','',mark));
+      chart.append(heading,bars,axis,el('p','dim','Столбец объединяет 64 байта. Высота по логарифмической шкале. Нажми, чтобы выбрать самый частый блок.'));
+      right.append(chart);
+      const table = el('div','pageTable');
+      const body = tableBlock(table,['Соседние адреса','От начала страницы','Входы']);
+      for (const n of near) {
+        const link = button(n.pc,() => choose(n),'link mono '+(n === current ? 'mint' : ''));
+        addCells(body,[link,'+0x'+(BigInt(n.pc)-base).toString(16),fmt(n.visits)]);
+      }
+      right.append(table);
+    }
     function drawNetwork() {
       right.replaceChildren();
       vertical = right.clientWidth < 650;
       const head = el('div','row'), meta = el('p','mono dim');
       head.append(el('strong','mono',short(current)),el('span','push mono mint','×'+fmt(current.visits)));
       meta.textContent = [current.pc,current.module && pc(current),current.cr3 && 'CR3 '+current.cr3,
-        current.host_pid && 'QEMU '+current.host_pid].filter(Boolean).join('  ·  ');
+        processName(current),current.pid && 'PID '+current.pid,current.host_pid && 'QEMU '+current.host_pid].filter(Boolean).join('  ·  ');
       right.append(head,meta);
-      const linked = run.rows.find(h => spaceKey(h) === spaceKey(current) &&
-        (h.rip === current.pc || h.tb === current.pc || h.tb_vaddr === current.pc));
+      if (current.range) right.append(el('p','mono dim','.pdata · '+current.range));
+      if (current.module_source === 'peb_range')
+        right.append(el('p','hint','Имя модуля уточнено позже по диапазону из PEB того же процесса. При первом входе имени ещё не было.'));
+      const linked = run.rows.find(h =>
+        (h.rip === current.pc || h.tb === current.pc || h.tb_vaddr === current.pc ||
+          (isFinding(h) && h.crypto.tb_path?.includes(current.pc))) &&
+        sameProcess(current,h));
       if (linked) right.append(button('К событию '+label(linked),() => goTo(linked),'link'));
-      if (!edges.length) {
-        right.append(el('p','hint',run.start?.map_edges ? 'Не зарегистрировано переходов между блоками.' :
+      if (!edgeCount) {
+        if (source === 'blocks') drawPage();
+        right.append(el('p','dim',run.start?.map_edges ? 'Не зарегистрировано переходов между блоками.' :
           'Для записи переходов задай map_edges=1 вместе с exec_map=1.'));
         return;
       }
-      const loops = current.outgoing.find(e => e.dst === current);
-      const incoming = current.incoming.filter(e => e.src !== current);
-      const outgoing = current.outgoing.filter(e => e.dst !== current);
+      const local = graph.neighbors(current);
+      const loops = local.outgoing.find(e => e.dst === current);
+      const incoming = local.incoming.filter(e => e.src !== current);
+      const outgoing = local.outgoing.filter(e => e.dst !== current);
       const n = Math.max(3,Math.min(6,Math.max(incoming.length,outgoing.length)));
       const height = 66*n+64, cy = 35+33*n, svgNS = 'http://www.w3.org/2000/svg';
       const shape = (tagName,attrs,text) => {
@@ -2162,25 +2521,35 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function rebuild() {
       const q = query.value.toLowerCase().trim();
-      shown = nodes.filter(n => (!mod.value || (n.module || 'Без модуля') === mod.value) &&
-        (!q || [n.pc,n.symbol,n.module,n.rva,n.cr3,n.host_pid].join(' ').toLowerCase().includes(q)));
-      ordered = [...shown].sort((a,b) => spaceKey(a).localeCompare(spaceKey(b)) || addressOrder(a.pc,b.pc));
+      const module = mod.value.toLowerCase(), root = process.value;
+      shown = !module && !root && !q ? nodes : nodes.filter(n =>
+        (!root || (n.cr3 === root && processName(n))) && (!module || (n.module || 'Без модуля').toLowerCase() === module) &&
+        (!q || [n.pc,n.symbol,n.module,n.rva,n.cr3,n.host_pid,n.pid,n.range,processName(n)].some(
+          v => v != null && String(v).toLowerCase().includes(q))));
+      ordered = [...shown].sort(locationOrder);
+      cells = position = null;
       left.replaceChildren(); right.replaceChildren();
       summary.textContent = fmt(shown.length)+' / '+fmt(nodes.length);
       heatBox.hidden = !shown.length;
       if (!shown.length) { left.append(el('p','hint','Нет блоков для этого фильтра.')); return; }
-      if (!shown.includes(current)) current = shown[0];
+      if (locationIndex(ordered,current) < 0) current = shown[0];
       const seen = new Set(), symbols = new Set();
       for (const n of shown) if (n.symbol) (seen.has(n.symbol) ? symbols : seen).add(n.symbol);
       pagedTable(left,['Блок','Входы'],shown,n => {
         const link = button(short(n),() => choose(n),'link cut'); link.title = describe(n);
         if (n.symbol && symbols.has(n.symbol)) link.append(el('small','dim cut',' '+n.pc));
-        link.dataset.block = n.key; link.setAttribute('aria-current',String(current === n));
+        link.dataset.block = blockKey(n); link.setAttribute('aria-current',String(current === n));
         return [link,fmt(n.visits)];
       },50);
       drawHeat(); drawNetwork();
     }
-    query.oninput = mod.onchange = rebuild;
+    let timer;
+    query.oninput = () => {
+      clearTimeout(timer);
+      if (nodes.length < 50000) rebuild();
+      else timer = setTimeout(() => { if (query.isConnected) rebuild(); },140);
+    };
+    process.onchange = mod.onchange = () => { clearTimeout(timer); rebuild(); };
     rebuild();
   }
   function renderChanges() {

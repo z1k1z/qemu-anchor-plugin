@@ -9,6 +9,11 @@ Capstone 5.0.9. Сценарии измеряют целый процесс QEMU
 Значения ниже — медианы. На коротких запусках вклад инициализации велик.
 Для своего гостя повтори замеры с теми же данными на одних и тех же ядрах.
 
+[Новая серия замеров](qemu-validation.md) охватывает реальную Windows PE
+в QEMU, SQLite, принудительное разбиение на блоки по одной инструкции
+и сравнение с версией `33057bd`. В таблицах стоимости ниже оставлены
+результаты предыдущих сборок для воспроизводимости.
+
 ## Точность по адресам
 
 В [исходнике контрольной программы](../tests/fixtures/compiler.c) одна
@@ -25,6 +30,11 @@ Capstone 5.0.9. Сценарии измеряют целый процесс QEMU
 | MSVC 19.52.37032, PE x64 | `/Od`, `/O1`, `/O2`, `/Ox` | 3/4 | 4/4 |
 | **Итого** | | **13/17** | **17/17** |
 
+В актуальной сборке режим `crypto_spills=auto` по умолчанию дает **17/17**
+и на обычном делении QEMU, и при `--split --cross-tb`. В отдельном тесте
+[WinPE](qemu-validation.md#проверка-в-windows-pe) загрузила четыре целых
+PE через штатный загрузчик.
+
 Все четыре ранее пропущенных варианта были собраны без оптимизации.
 Дополнительных срабатываний в этих программах не было. Это небольшой
 тест одного шаблона и одного близкого отрицательного примера.
@@ -33,8 +43,8 @@ Capstone 5.0.9. Сценарии измеряют целый процесс QEMU
 ее без перекомпиляции в QEMU system на [тестовом образе](../tests/fixtures/context.s).
 Проверяются фильтр по модулю и адрес относительно базы. Для MSVC
 [Windows-сборка](../tests/build-msvc.cmd) также запускает сами программы
-на Windows. В QEMU используется синтетический контекст Windows. Загрузка
-целой ОС и произвольных PE в этот тест не входит. [Прогон GitHub Actions](https://github.com/z1k1z/qemu-anchor-plugin/actions/runs/52174803077)
+на Windows. Быстрый тест в CI использует синтетический контекст Windows.
+Для локальной проверки загрузчика есть отдельный `tests/winpe.py`. [Прогон GitHub Actions](https://github.com/z1k1z/qemu-anchor-plugin/actions/runs/52174803077)
 подтвердил 17/17 адресов при `crypto_spills=1`. Для сравнения оба режима
 проверены локально с теми же четырьмя PE из артефакта Windows-сборки.
 
@@ -177,7 +187,8 @@ node --expose-gc tests/viewer_bench.mjs 65536
 ```bash
 p=build/libanchor.so
 python3 tests/validation.py "$p" --elf --clang-cl --libraries --controls
-python3 tests/validation.py "$p" --elf --clang-cl --libraries --controls --spills --check
+python3 tests/validation.py "$p" --elf --clang-cl --libraries --controls --check
+python3 tests/validation.py "$p" --elf --clang-cl --cross-tb --split --check
 python3 tests/crypto_bench.py "$p" --spills --openssl-major 3 --sizes 64 4096 16384
 python3 tests/crypto_bench.py "$p" --spills --openssl-major 4 --sizes 64 4096 16384
 taskset --cpu-list 2,4 python3 tests/crypto_bench.py "$p" --bench-only -n 13 \

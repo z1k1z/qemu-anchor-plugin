@@ -205,6 +205,21 @@ try {
     await click('[data-view="'+name+'"]');
     await check('document.documentElement.scrollWidth <= 390');
   }
+  await navigate('path.html');
+  await until('!!document.querySelector(".findingPath")');
+  await click('.findingPath summary');
+  await check('document.querySelector(".findingPath").innerText.includes("→")');
+  await check('document.documentElement.scrollWidth <= 390');
+  await until('document.querySelectorAll(".findingPath button").length === 4');
+  await click('.findingPath button');
+  await check('!!document.querySelector("#network .vertex.selected")');
+  await check('document.querySelector(".connections").innerText.includes("К событию")');
+  await navigate('heat.html');
+  await until('!!document.querySelector(".pageBins button")');
+  await check('document.querySelectorAll(".pageBins > *").length === 64');
+  await click('.pageBins button');
+  await check('!!document.querySelector(".pageTable tbody tr")');
+  await check('document.documentElement.scrollWidth <= 390');
   await navigate('map.html');
   await until('!!document.querySelector("#network .vertex.selected")');
   await check('document.querySelector("#network").classList.contains("vertical")');

@@ -120,14 +120,57 @@ assert.equal(aes.instructions, 2);
 assert.equal(aes.patterns, 0);
 assert.match(aes.detail, /SM4/);
 assert.equal(aes.rules.length, 2);
+assert.equal(aes.isolated,false);
+assert.equal(familySummary(aes.rows.filter(h => h.crypto.instruction_only)).isolated,true);
+const crossedBlocks = load('path.html').findings[0].crypto;
+assert.equal(crossedBlocks.path_blocks,4);
+assert.equal(load('longpath.html').findings[0].crypto.path_blocks,256);
+assert.ok(crossedBlocks.tb_path.every(validAddress));
+const pageTest = [
+  {pc:'0x1000',cr3:'0x1',visits:2},{pc:'0x1001',cr3:'0x1',visits:9},{pc:'0x1fff',cr3:'0x1',visits:6},
+  {pc:'0x2000',cr3:'0x1',visits:5},{pc:'0x1000',cr3:'0x2',visits:4}
+];
+const pageData = blockPage(pageTest,pageTest[1]);
+assert.equal(locationIndex(pageTest,{...pageTest[1]}),-1);
+for (let i=0; i<pageTest.length; i++) assert.equal(locationIndex(pageTest,pageTest[i]),i);
+const cells = heatCells(pageTest,2);
+assert.equal(cells.length,3);
+assert.equal(cells[0].hottest,pageTest[1]);
+assert.equal(cells[1].hottest,pageTest[2]);
+assert.equal(cells[2].last,pageTest[4]);
+const owner = {cr3:'0x2000',host_pid:8,pid:312};
+assert.ok(sameProcess(owner,{...owner,cr3:'0x8000000000002092'}));
+for (const wrong of [{pid:1},{host_pid:2},{cr3:'0x3000'}])
+  assert.ok(!sameProcess(owner,{...owner,...wrong}));
+assert.equal(pageData.total,17);
+assert.equal(pageData.bins[0].visits,11);
+assert.equal(pageData.bins[63].visits,6);
+assert.equal(pageData.bins[0].peak,pageTest[1]);
+assert.equal(pageData.near.length,3);
 const stripped = {...signals.rows[0],symbol:undefined,rip:'0xfffffffffffee003'};
 assert.equal(groupFindings([stripped])[0].functions[0].name, '0xfffffffffffee000 … +ff');
 assert.equal(groupFindings([stripped,{...stripped, cr3:'0x5000'}]).length, 2);
+const peHit = {...stripped, module:'pe.exe', rva:'0x10ff', range_source:'pe_exception',
+  range_start:'0x10f0', range_end:'0x1102'};
+const peGroups = groupFindings([peHit, {...peHit,rva:'0x1100'},
+  {...peHit,rva:'0x1102',range_start:'0x1102',range_end:'0x110a'}])[0].functions;
+assert.equal(peGroups.length, 2);
+assert.equal(peGroups[0].name, 'RVA 0x10f0 … 0x1101');
+assert.equal(peGroups[0].count, 2);
+assert.equal(peGroups[0].known, false);
+assert.match(peGroups[0].source, /\.pdata/);
+assert.equal(groupFindings([{...peHit, symbol:'example'}])[0].functions[0].name, 'example');
+assert.equal(groupFindings([{...peHit, rva:'0x1102'}])[0].functions[0].source, 'Участок 256 Б');
 const graph = executionGraph(load('map.html'));
 assert.equal(graph.nodes.length, 6);
-assert.equal(graph.edges.length, 7);
-assert.equal(graph.edges.reduce((n,e) => n+e.visits,0), 13);
-assert.equal(graph.nodes.find(v => v.symbol === 'merge').outgoing[0].visits, 3);
+assert.equal(graph.edgeCount, 7);
+assert.equal(graph.nodes.flatMap(graph.neighbors).flatMap(n => n.outgoing).reduce((n,e) => n+e.visits,0),13);
+assert.equal(graph.neighbors(graph.nodes.find(v => v.symbol === 'merge')).outgoing[0].visits, 3);
+const crossed = executionGraph({blocks:[{id:0,pc:'0x10',cr3:'0x1',visits:1},
+  {id:999,pc:'0x20',cr3:'0x2',visits:1},{id:0,pc:'0x10',cr3:'0x1',host_pid:42,visits:1}],
+  edges:[{src:0,dst:999,visits:1},{src:0,dst:0,host_pid:42,visits:2},{src:999,dst:42,visits:1}]});
+assert.equal(crossed.edgeCount,1);
+assert.equal(crossed.neighbors(crossed.nodes.find(b => b.host_pid === 42)).incoming[0].visits,2);
 // Count comparisons ignore host PID and use module-relative addresses. A
 // filtered, truncated or unrecorded map must not supply a spurious zero.
 const mapA = load('map.html'), mapB = load('map.html');
@@ -138,6 +181,7 @@ for (const [i,r] of [mapA,mapB].entries()) {
     if (i) b.pc = '0x'+(Number(b.pc)+0x200000).toString(16);
     b.host_pid = 200+i;
   }
+  r.edges = Array.from(r.edges);
   for (const e of r.edges) e.host_pid = 200+i;
 }
 mapB.blocks.find(b => b.symbol === 'merge').visits += 9;
@@ -152,6 +196,39 @@ const duplicate = {...mapA.blocks[0],host_pid:999,visits:50};
 const aggregate = mapMatrix([{...mapA,blocks:[mapA.blocks[0],duplicate]}],false).rows[0].items[0];
 assert.equal(aggregate.visits,50+mapA.blocks[0].visits);
 assert.equal(aggregate[peakRecord],duplicate);
+// Exact integers across page boundaries, owners, unusually wide IDs
+// and multiple copies of a DLL at the same relative source/destination.
+const store = new EdgeTable();
+for (let i=0; i<8194; i++) {
+  const edge = {src:i+1,dst:i%3 ? i+2 : 2**40+i,host_pid:i%5,visits:2**40+i};
+  store.push(edge);
+  assert.deepEqual(store.at(i),edge);
+}
+for (const i of [0,63,64,4095,4096,8191,8192]) {
+  assert.equal(store.at(i).dst,i%3 ? i+2 : 2**40+i);
+  assert.equal(store.at(i).host_pid,i%5);
+  assert.equal(store.count(i),2**40+i);
+}
+const packedRun = new Run();
+packedRun.start = {exec_map:true,map_edges:true};
+packedRun.exits = [{}];
+for (const pid of [7,11,13]) {
+  packedRun.blocks.push({host_pid:pid,id:1,module:'dup.dll',rva:'0x2',pc:'0x1002',visits:pid});
+  packedRun.blocks.push({host_pid:pid,id:2,module:'dup.dll',rva:'0x3',pc:'0x1003',visits:pid});
+  packedRun.edges.push({host_pid:pid,src:1,dst:2,visits:pid});
+}
+const folded = mapMatrix([packedRun],true);
+assert.equal(folded.rows.length,1);
+assert.equal(folded.visits(folded.rows[0],0),31);
+assert.equal(folded.cell(folded.rows[0],0)[peakRecord].host_pid,13);
+const packedGraph = executionGraph(packedRun);
+assert.equal(packedGraph.edgeCount,3);
+for (const node of packedGraph.nodes) {
+  const local = packedGraph.neighbors(node);
+  const edge = (node.id === 1 ? local.outgoing : local.incoming)[0];
+  assert.equal(edge.src.host_pid,edge.dst.host_pid);
+  assert.equal(edge.visits,node.host_pid);
+}
 const arcs = mapMatrix([mapA,mapB],true);
 assert.equal(arcs.rows.length,7);
 assert.equal(arcs.rows[0].spread,11);
@@ -175,7 +252,7 @@ assert.equal(windowGraph.source,'history');
 assert.ok(windowGraph.nodes.length > 0);
 const isolated = executionGraph({rows:[{history:[{pc:'0x10'}]},{history:[{pc:'0x20'}]}],
   blocks:[],tails:new Map()});
-assert.equal(isolated.edges.length,0);
+assert.equal(isolated.edgeCount,0);
 const together = parseRuns(readFileSync('bundle.html','utf8'));
 assert.equal(together.length, 3);
 assert.equal(together[0].title,'signals.html');
@@ -195,6 +272,21 @@ assert.equal(split.title,'два');
 assert.equal(split.rows.length,run.rows.length);
 assert.equal(split.bad,0);
 assert.deepEqual(await readFileRuns(fragments,() => true),[]);
+for (const newline of ['\n','\r\n']) {
+  const blob = new Blob(['\uFEFF{"event":"run_boundary","name":"январь"}'+newline,
+    readFileSync('run.html','utf8').trim().replace(/\r?\n/g,newline)]);
+  const [picked] = await readFileRuns(blob,() => false);
+  assert.equal(picked.title,'январь');
+  assert.equal(picked.bad,0);
+  assert.equal(picked.parts.values().next().value[0].data,undefined);
+  assert.deepEqual((await restore(picked,hits(picked)[1])).bytes,(await restore(run,hits(run)[1])).bytes);
+}
+const cp = parseRun('{"event":"plugin_start","ts":1,"exec_map":true,"map_snapshot":true}\n'+
+  '{"event":"map_checkpoint","partial":true,"sequence":2}');
+assert.equal(cp.checkpoint.sequence,2);
+assert.ok(mapMatrix([mapA,cp],false).rows.every(r => !r.different));
+assert.equal(readRuns([{event:'plugin_start',ts:1},{event:'exec_batch',kind:'exec_block',
+  records:[{event:'plugin_exit'}]}])[0].bad,1);
 const matrix = compareMatrix([signals,parsed,mixed]);
 assert.equal(matrix.length,18);
 assert.equal(matrix.filter(row => row.different).length,7);

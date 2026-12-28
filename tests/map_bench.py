@@ -6,7 +6,7 @@ import os
 from statistics import median
 import tempfile
 
-from check import assemble
+from check import assemble, system_command
 from crypto_bench import timed
 
 
@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plugins", nargs="+", type=Path)
     parser.add_argument("-n", type=int, default=9)
+    parser.add_argument("--system", action="store_true", help="use a 64-bit full-system TCG guest")
     args = parser.parse_args()
     if args.n < 1 or not __debug__:
         parser.error("use positive run counts and enable assertions")
@@ -26,19 +27,29 @@ def main():
     with tempfile.TemporaryDirectory(prefix="anchor-map-") as work:
         try:
             os.chdir(work)
-            for program, entries in [("hot", 1000005), ("map", 1500002)]:
-                assemble(program, 64, define="LONG_RUN" if program == "map" else None)
+            programs = [("context", 2000001)] if args.system else [("hot", 1000005), ("map", 1500002)]
+            for program, entries in programs:
+                if args.system:
+                    assemble(program, 64, rom=True, define="MAP_HOT")
+                else:
+                    assemble(program, 64, define="LONG_RUN" if program == "map" else None)
                 print(f"{program}: {entries} TB entries, medians of {args.n} processes and one warm-up per mode.")
                 samples = {(name, i): [] for name in cases for i in range(len(plugins))}
                 order = list(samples)
                 for rep in range(args.n+1):
                     for mode, i in order:
                         opts = f"{plugins[i]},out=events.jsonl,va=1,regs=0,peb_walk=0" + cases[mode]
-                        cost, rows = timed(["qemu-x86_64", "-plugin", opts, "./"+program])
+                        if args.system:
+                            opts += ",guest_bits=64,map_from=0x51000,map_to=0x51004"
+                            cost, rows = timed(system_command("system-x86_64", opts), expected=1)
+                        else:
+                            cost, rows = timed(["qemu-x86_64", "-plugin", opts, "./"+program])
                         end = rows[-1]
                         blocks = [r for r in rows if r["event"] == "exec_block"]
                         edges = [r for r in rows if r["event"] == "exec_edge"]
                         assert sum(r["visits"] for r in blocks) == (entries if "exec_map" in cases[mode] else 0)
+                        if args.system and blocks:
+                            assert {r["pc"]: r["visits"] for r in blocks} == {"0x51000": 2000000, "0x51004": 1}
                         if "map_edges" in cases[mode]:
                             assert sum(r["visits"] for r in edges) + end["map_edges_missed"] == entries-1
                         else:

@@ -5,7 +5,7 @@
  * One node represents one instruction, not a physical register. A write
  * creates a new value, and a register copy preserves the original one.
  * Comparing node pointers tests data dependencies even when the compiler
- * interleaves several independent rounds. All nodes die at the TB boundary.
+ * interleaves several independent rounds. Nodes live only during one scan.
  */
 #ifndef ANCHOR_CRYPTO_MATCH_H
 #define ANCHOR_CRYPTO_MATCH_H
@@ -41,6 +41,7 @@ typedef struct {
     CryptoLevel level;
     unsigned count;
     CryptoInsn *evidence[CRYPTO_EVIDENCE_MAX];
+    bool instruction_only;
 } CryptoMatch;
 
 typedef void (*CryptoEmit)(const CryptoMatch *, void *);
@@ -141,9 +142,11 @@ static void crypto_isa(CryptoInsn *op, CryptoLevel minimum, CryptoEmit emit, voi
         CryptoLevel level;
     } rules[] = {
         { " aesenc vaesenc ", "AES", "Аппаратная инструкция одного раунда шифрования AES.", CRYPTO_EXACT },
-        { " aesenclast vaesenclast ", "AES", "Последний раунд шифрования AES.", CRYPTO_EXACT },
+        { " aesenclast vaesenclast ", "AES", "Инструкция последнего раунда AES. Её также используют как "
+          "подстановку байтов, например в SM4. Для гипотезы об AES нужны другие признаки.", CRYPTO_EXACT },
         { " aesdec vaesdec ", "AES", "Аппаратная инструкция одного раунда расшифрования AES.", CRYPTO_EXACT },
-        { " aesdeclast vaesdeclast ", "AES", "Последний раунд расшифрования AES.", CRYPTO_EXACT },
+        { " aesdeclast vaesdeclast ", "AES", "Инструкция последнего обратного раунда AES. Отдельная "
+          "подстановка байтов не позволяет установить алгоритм функции.", CRYPTO_EXACT },
         { " aesimc vaesimc ", "AES", "Специализированное преобразование InvMixColumns для AES.", CRYPTO_EXACT },
         { " aeskeygenassist vaeskeygenassist ", "AES", "Специализированная инструкция расписания ключей AES.", CRYPTO_EXACT },
         { " sha1rnds4 sha1nexte sha1msg1 sha1msg2 ", "SHA-1",
@@ -174,7 +177,9 @@ static void crypto_isa(CryptoInsn *op, CryptoLevel minimum, CryptoEmit emit, voi
         char id[32] = "X86.";
         for (size_t j = 0; j < n; j++) id[4+j] = g_ascii_toupper(p[j]);
         CryptoMatch m = { .id = id, .algorithm = rules[i].algorithm,
-                          .reason = rules[i].reason, .level = rules[i].level };
+                          .reason = rules[i].reason, .level = rules[i].level,
+                          .instruction_only = g_str_has_suffix(id, "AESENCLAST") ||
+                                              g_str_has_suffix(id, "AESDECLAST") };
         crypto_evidence(&m, op);
         emit(&m, user);
         return;
@@ -257,7 +262,12 @@ static unsigned crypto_operands(char *s, char **args, bool *att)
     return count;
 }
 
-static bool crypto_lea(char *source, CryptoInsn **regs, CryptoInsn *op)
+static inline unsigned crypto_scalar_bit(int reg)
+{
+    return (unsigned)reg < 16 ? 1u << reg : 0;
+}
+
+static bool crypto_lea(char *source, CryptoInsn **regs, CryptoInsn *op, unsigned reloads)
 {
     char *open = strchr(source, '(');
     if (!open) return false;
@@ -287,6 +297,7 @@ static bool crypto_lea(char *source, CryptoInsn **regs, CryptoInsn *op)
     if (a < 0 || b < 0) return false;
     op->a = regs[a];
     op->b = regs[b];
+    op->stack_flow = (reloads & (crypto_scalar_bit(a) | crypto_scalar_bit(b))) != 0;
     return true;
 }
 
@@ -313,10 +324,13 @@ static void crypto_table_operand(CryptoInsn *op, const char *address, int dest, 
 /* Optional local spill tracking. No guest stack reads. Only direct scalar
  * stack/frame-relative accesses with a known size can share a value.
  * An arbitrary store, a change of base, an overlap or an unknown width
- * discards the frame. Never carry the map across translation blocks. */
+ * discards the frame. Never carry the map across independent scans. */
 enum { CRYPTO_SPILLS = 32 };
 typedef struct {
     unsigned used, base;
+    /* A MOV can alias an earlier node. Mark the consuming operation, not
+     * that shared node or unrelated uses of the original register. */
+    unsigned reloads;
     struct { int offset; unsigned width; } slots[CRYPTO_SPILLS];
 } CryptoFrame;
 
@@ -405,10 +419,14 @@ static void crypto_decode(CryptoInsn *op, CryptoInsn **regs, CryptoFrame *frame)
     char *sep = strpbrk(mn, " \t");
     if (!sep) {
         if (frame && strcmp(mn, "nop")) frame->used = 0;
-        if (!strcmp(mn, "cpuid")) for (unsigned r = 0; r < 4; r++) regs[r] = op;
+        if (!strcmp(mn, "cpuid")) {
+            for (unsigned r = 0; r < 4; r++) regs[r] = op;
+            if (frame) frame->reloads &= ~15u;
+        }
         if (!strcmp(mn, "rdtsc") || !strcmp(mn, "rdtscp")) {
             regs[0] = regs[2] = op;
             if (mn[5]) regs[1] = op;
+            if (frame) frame->reloads &= ~(mn[5] ? 7u : 5u);
         }
         if (!strcmp(mn, "vzeroall") || !strcmp(mn, "vzeroupper"))
             for (unsigned r = 16; r < CRYPTO_REGISTERS; r++) regs[r] = op;
@@ -423,6 +441,7 @@ static void crypto_decode(CryptoInsn *op, CryptoInsn **regs, CryptoFrame *frame)
     if (n == 1 && (g_str_has_prefix(mn, "mul") || g_str_has_prefix(mn, "imul") ||
                    g_str_has_prefix(mn, "div") || g_str_has_prefix(mn, "idiv"))) {
         regs[0] = regs[2] = op;
+        if (frame) frame->reloads &= ~5u;
         return;
     }
     unsigned ignored;
@@ -456,11 +475,17 @@ static void crypto_decode(CryptoInsn *op, CryptoInsn **regs, CryptoFrame *frame)
         g_str_has_prefix(mn, "cmpxchg") || g_str_has_prefix(mn, "mulx")) {
         regs[dest] = op;
         if (src >= 0) regs[src] = op;
-        if (g_str_has_prefix(mn, "cmpxchg")) regs[0] = op;
+        if (frame) frame->reloads &= ~(crypto_scalar_bit(dest) | crypto_scalar_bit(src));
+        if (g_str_has_prefix(mn, "cmpxchg")) {
+            regs[0] = op;
+            if (frame) frame->reloads &= ~1u;
+        }
         return;
     }
     if (g_str_has_prefix(mn, "cmp") || g_str_has_prefix(mn, "test") ||
         g_str_has_prefix(mn, "nop") || g_str_has_prefix(mn, "push")) return;
+    unsigned reloads = frame ? frame->reloads : 0;
+    if (frame) frame->reloads &= ~crypto_scalar_bit(dest);
     regs[dest] = op;
     if (n < 2 || (op->width && op->width < 32)) return;
     bool vector = op->vector = crypto_is_vector(dest);
@@ -476,15 +501,21 @@ static void crypto_decode(CryptoInsn *op, CryptoInsn **regs, CryptoFrame *frame)
     if (!strcmp(mn, "mov") || !strcmp(mn, "movdqa") || !strcmp(mn, "movdqu") ||
         !strcmp(mn, "movaps") || !strcmp(mn, "movups") || !strcmp(mn, "movdqa32") ||
         !strcmp(mn, "movdqu32") || !strcmp(mn, "movdqa64") || !strcmp(mn, "movdqu64")) {
-        if (src >= 0 && crypto_is_vector(src) == vector) regs[dest] = regs[src] == op ? old : regs[src];
+        if (src >= 0 && crypto_is_vector(src) == vector) {
+            regs[dest] = regs[src] == op ? old : regs[src];
+            if (frame && (src >= CRYPTO_REGISTERS || (reloads & crypto_scalar_bit(src))))
+                frame->reloads |= crypto_scalar_bit(dest);
+        }
         return;
     }
     if (!strcmp(mn, "lea")) {
         regs[dest] = old;
-        if (crypto_lea(args[0], regs, op)) op->op = OP_ADD;
+        if (crypto_lea(args[0], regs, op, reloads)) op->op = OP_ADD;
         regs[dest] = op;
         return;
     }
+    if (reloads & (crypto_scalar_bit(src) | crypto_scalar_bit(n == 2 ? dest : src2)))
+        op->stack_flow = true;
     op->a = n == 2 ? old : src < 0 ? NULL : src == dest ? old : regs[src];
     op->b = n == 2 ? (src < 0 ? NULL : src == dest ? old : regs[src]) :
                     (src2 < 0 ? NULL : src2 == dest ? old : regs[src2]);
@@ -1317,7 +1348,7 @@ static void crypto_software(CryptoInsn *ops, size_t count, CryptoLevel minimum, 
     CryptoInsn inputs[CRYPTO_REGISTERS] = {0};
     CryptoInsn *regs[CRYPTO_REGISTERS + CRYPTO_SPILLS];
     CryptoFrame frame;
-    frame.used = 0;
+    frame.used = frame.reloads = 0;
     for (unsigned r = 0; r < CRYPTO_REGISTERS; r++) regs[r] = &inputs[r];
     for (size_t i = 0; i < count; i++) crypto_decode(&ops[i], regs, spills ? &frame : NULL);
     crypto_mixes(ops, count, minimum, emit, user);

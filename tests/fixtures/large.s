@@ -1,11 +1,11 @@
-# A sparse 512 MiB range. Leave readable data on both ends of a 17 MiB
+# A sparse 544 MiB range. Leave readable data on both ends of a 17 MiB
 # gap, as well as seventeen isolated holes for metadata truncation.
 .global _start
 .text
 _start:
     mov $buffer, %edi
     movb $0x51, (%rdi)
-    movb $0x5a, 0x1fffffff(%rdi)
+    movb $0x5a, 0x21ffffff(%rdi)
     add $4096,%edi
     mov $17,%ebx
 unmap:
@@ -38,4 +38,4 @@ done:
 .bss
 .balign 4096
 buffer:
-    .zero 0x20000000
+    .zero 0x22000000

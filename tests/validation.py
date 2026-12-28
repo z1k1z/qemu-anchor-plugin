@@ -27,12 +27,14 @@ HASHES = {"md5": "md5", "sha1": "sha1", "sha224": "sha2-32", "sha256": "sha2-32"
 def matches():
     rows = [json.loads(line) for line in Path("log.jsonl").read_text().splitlines()]
     assert rows[-1]["event"] == "plugin_exit" and not rows[-1]["crypto_limit_reached"]
-    assert not rows[-1]["crypto_site_overflow"]
+    assert not rows[-1]["crypto_site_overflow"] and not rows[-1].get("crypto_path_overflow")
     return [r for r in rows if r["event"] == "crypto_match"]
 
 
 def profile(args, cmd, data=None, count=False):
     wrapper = ["qemu-x86_64", "-cpu", args.cpu]
+    if args.split and cmd[0] == "./compiler":
+        wrapper.append("-one-insn-per-tb")
     if count:
         Path("dispatch.count").unlink(missing_ok=True)
         wrapper += ["-plugin", "./dispatch.so"]
@@ -152,7 +154,10 @@ def pe_test(args, exe, label):
         "--defsym", f"ENTRY_OFF={names['anchor_entry']-base}", "-o", "rom.o", FIXTURES / "context.s")
     run("ld", "-m", "elf_x86_64", "--build-id=none", "-Ttext", "0xf0000", "-o", "rom", "rom.o")
     run("objcopy", "-O", "binary", "-j", ".text", "rom", "fixture.bin")
-    run(*system_command("system-x86_64", args.plugin + ",guest_bits=64,crypto_module=host.exe"), expected=1)
+    cmd = system_command("system-x86_64", args.plugin + ",guest_bits=64,crypto_module=host.exe")
+    if args.split:
+        cmd[cmd.index("tcg")] = "tcg,one-insn-per-tb=on"
+    run(*cmd, expected=1)
     rows = matches()
     assert all(r["module"] == "host.exe" and int(r["rva"], 16) == int(r["rip"], 16) - 0x50000 for r in rows)
     start = names["motif"]
@@ -185,14 +190,24 @@ def main():
     parser.add_argument("--elf", action="store_true")
     parser.add_argument("--clang-cl", action="store_true")
     parser.add_argument("--msvc", type=Path, help="directory produced by the Windows build of compiler.c")
-    parser.add_argument("--spills", action="store_true")
+    spills = parser.add_mutually_exclusive_group()
+    spills.add_argument("--spills", action="store_true", help="force stack tracking instead of automatic selection")
+    spills.add_argument("--no-spills", action="store_true", help="disable tracking of stack slots")
+    parser.add_argument("--cross-tb", action="store_true", help="also scan verified executed paths")
+    parser.add_argument("--split", action="store_true", help="force one instruction per TB for compiler fixtures")
     parser.add_argument("--check", action="store_true", help="gate the labelled tests and exact addresses")
     args = parser.parse_args()
     if not __debug__ or not any((args.controls, args.elf, args.libraries, args.msvc, args.clang_cl)):
         parser.error("select at least one test suite and enable Python assertions")
     args.plugin = str(args.plugin.resolve(strict=True)) + ",out=log.jsonl,crypto=1"
+    if args.split and not any((args.elf, args.msvc, args.clang_cl)):
+        parser.error("--split requires compiler fixtures")
+    if args.cross_tb:
+        args.plugin += ",crypto_cross_tb=1"
     if args.spills:
         args.plugin += ",crypto_spills=1"
+    elif args.no_spills:
+        args.plugin += ",crypto_spills=0"
     if args.msvc:
         args.msvc = args.msvc.resolve(strict=True)
     original = Path.cwd()

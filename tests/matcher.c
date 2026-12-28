@@ -49,6 +49,25 @@ static void check_at(const char *code, const char *id, CryptoLevel level, Crypto
     check_mode(code, id, level, minimum, true);
 }
 
+static void check_reload_labels(void)
+{
+    CryptoInsn ops[] = {
+        { .text = "movl %eax,-4(%rbp)" }, { .text = "movl -4(%rbp),%edx" },
+        { .text = "movl %edx,%ebx" }, { .text = "addl %eax,%ecx" },
+        { .text = "xorl %ebx,%ecx" }, { .text = "leal (%edx,%ecx),%ecx" },
+        { .text = "movl %eax,%edx" }, { .text = "roll $8,%edx" },
+        { .text = "cpuid" }, { .text = "addl %ebx,%eax" }
+    };
+    CryptoInsn *regs[CRYPTO_REGISTERS + CRYPTO_SPILLS] = {0};
+    CryptoFrame frame = {0};
+    for (unsigned i = 0; i < G_N_ELEMENTS(ops); i++) crypto_decode(&ops[i], regs, &frame);
+    g_assert_false(ops[3].stack_flow);
+    g_assert_true(ops[4].stack_flow);
+    g_assert_true(ops[5].stack_flow);
+    g_assert_false(ops[7].stack_flow);
+    g_assert_false(ops[9].stack_flow);
+}
+
 static void spill_tests(void)
 {
     const char *before =
@@ -304,6 +323,7 @@ static void mutation_tests(void)
 int main(void)
 {
     isa_tests();
+    check_reload_labels();
     spill_tests();
     pattern_tests();
     aggregate_tests();
